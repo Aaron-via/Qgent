@@ -42,7 +42,9 @@
 
 - `evidence_path` 形如 `Section: 5.4 Regularization, Block Index: 1`，由 Python 按 `content_tree` 的真实结构生成，**不采信模型回抄**
 - `text_chunks.content` 始终是原文，**不是模型的回声**
-- 回答里的每条 `Section: ..., Block Index: n` 被回查数据库真实存在的路径集合，对不上就在答案末尾追加「⚠️ 证据校验未通过」
+- 回答里的每条 `Section: ..., Block Index: n` 被回查数据库真实存在的路径集合；能匹配的引用会被改写成存储时的 canonical 标题（徽章永远等于 `content_tree` 里的 `sec_title`），对不上的降级为纯文本并附「⚠️ 证据校验未通过」，不再渲染成可信的徽章
+- 另一条完全独立于模型的路径：每次工具调用返回的 `evidence_path` 被 Python 收进本轮 ledger，作为 `sources` 随回答返回；前端在答案下方折叠展示「本次检索来源」。模型即使一条行内引用都没写，读者仍有可点击的真实来源
+- 点击徽章会在左侧打开对应论文并翻到相关页：`content_tree` 没有页码，页码由浏览器端在 PDF.js 文本层里找——优先搜工具返回的原文片段，其次搜章节标题，并跳过重复所有标题的目录页
 
 **3. 隔离由代码保证**
 
@@ -79,7 +81,7 @@
 │                    读侧（在线问答） │                       │
 │                                   │                       │
 │  web/ (React+TS) ─HTTP▶ qgent (FastAPI) ──▶ chat_agent.py │
-│   Vite + Query         /api/chat, upload    ReAct loop    │
+│   Vite + Query      /api/chat/stream        ReAct loop    │
 │   PDF.js + KaTeX       ChatSession           ├ execute_sql│
 │                        tasks (Postgres)      ├ search_…  │
 │                              ▲               └ search_…  │
@@ -389,6 +391,7 @@ Web 层读同一个状态：文献库里 `partial` 的论文带一个「缺 N �
 - **服务端状态**（论文库、任务轮询、聊天请求）交给 TanStack Query；**客户端状态**（模式、当前论文、各线程消息、pending）放在 Zustand，并用 `sessionStorage` 持久化线程和当前论文——刷新不丢对话。
 - **PDF 窗口化渲染原样保留**：每页先占位，只渲染视口附近的页，离屏释放 canvas。这部分是从 `index.html` 移植的，不是重写。
 - **不依赖 CDN**：`pdfjs-dist` 打包进按需 chunk，cMap 和标准字体在构建时复制到 `dist/pdfjs/`；`PdfViewer` 与 Markdown/KaTeX 都是懒加载，首屏只加载 React/Query/侧边栏。
+- **流式回答**：聊天走 `fetch` + `ReadableStream` 解析 `/api/chat/stream`（`EventSource` 不支持 POST body），工具调用以轨迹形式先于答案出现；文本按 token 追加，并且**边流边按 Markdown 渲染**——表格、公式、引用徽章在最终事件之前就会出现（未闭合的标记会短暂显示为原文，闭合后立即成形；delta 以 16ms 合并一次（约一个显示帧），避免逐 token 重新排版）。工具调用前的叙述会保留到下一段思考返回，`final` 到达后以权威结果替换草稿，并把所有叙述与工具调用折叠成一张默认收起的「思考过程」卡片。若首字节前就失败，回退到阻塞式 `/api/chat`。
 - `main.py` 在 `web/dist/index.html` 存在时托管构建产物，否则回退到旧版 `index.html`。
 
 ---
@@ -402,12 +405,15 @@ Web 层读同一个状态：文献库里 `partial` 的论文带一个「缺 N �
 - **入库按用户串行**：ingest/repair 用 `qgent:user:<id>` advisory lock；同一用户一次只跑一个，不同用户可在多个 `qgent.worker` 进程上并行。`parse_pdf.py --only <stem>` 保证一次只碰自己的 PDF，不会重复解析。解析单篇约 6 GB 内存，32 GB 机器建议先跑 2 个 worker。
 - **阶段并发槽**：`PARSE_CONCURRENCY`（默认 2）和 `EXTRACT_CONCURRENCY`（默认 2）用 Postgres advisory slot 限制全局同时解析/抽取的论文数量，worker 进程数再多也不会超过这个上限。抽取阶段受 API 限额约束，解析阶段受内存约束。
 - **单篇内的调用并发**：`EXTRACT_CALL_CONCURRENCY`（默认 4）让同一篇论文的表调用和文本批次并发执行，答案仍按原顺序处理，行数与串行一致；全局 `LLM_REQUESTS_PER_MINUTE` 仍然逐调用限流。
+- **抽取响应缓存**：`LLMClient.complete` 以 `model + system + user + max_tokens + thinking` 的 SHA-256 为键，把成功补全写到 `runs/llm_cache/`（Web worker 用每个用户自己的 `runs/u<id>/llm_cache`）。命中时零 API 调用、零 token、不占 RPM；`--replace`（目的就是重问模型）与 `--no-cache` 绕过缓存。缓存只存成功结果，空补全不落盘；prompt 或词表快照变了自然 miss，不会返回旧答案。
+- **解析/抽取重叠**：`WORKER_TASK_CONCURRENCY`（默认 1，最大 4）允许一个 worker 进程同时跑多个任务。解析吃 CPU、抽取大部分时间在等模型，设成 2 就能让另一个用户的解析填上这段空闲；每用户 advisory lock 仍保证同一用户串行，`PARSE_CONCURRENCY`/`EXTRACT_CONCURRENCY` 仍是全局上限。默认 1 保持旧的严格串行语义。
+- **流式问答**：`POST /api/chat/stream` 用 SSE 推送 `start`/`step`/`delta`/`tool`/`tool_result`/`final`/`error`。同步 Agent 跑在工作线程里，事件经 `queue.Queue` 交给 `StreamingResponse`；15 秒无事件时发 `: ping` 注释帧，配合 `X-Accel-Buffering: no` 防止代理积压。`final` 才是权威结果（含引用回查后的 citations 与工具返回的 `sources`），流式文本只是预览；前端解析事件流，若服务端不支持或代理缓冲导致失败，自动回退到阻塞式 `/api/chat`。工具调用前的叙述会在界面上保留到下一段思考出现，最终答案到达时连同工具轨迹折叠成一张「思考过程」卡片（默认收起）。
 - **每用户配额**：`MAX_PAPERS_PER_USER`（默认 200 篇）/ `MAX_STORAGE_BYTES_PER_USER`（默认 2 GiB），上传时检查论文数和用户目录里的 PDF 总大小；设为 0 表示不限。
 - **LLM 预算与台账**：`LLM_REQUESTS_PER_MINUTE` 是跨进程的全局 RPM 窗口（chat + 抽取共享）；每次成功调用把 prompt/completion/total tokens、按 `LLM_INPUT_COST_PER_MILLION` / `LLM_OUTPUT_COST_PER_MILLION` 估算的 cost 写进 `llm_calls`；`MAX_DAILY_TOKENS_PER_USER` 超限时聊天返回 429、抽取任务失败并带原因。`GET /api/usage` 返回当前用户今日 tokens/cost/calls/上限；`/metrics` 有 `qgent_llm_calls_total`、`qgent_llm_tokens_total`、`qgent_llm_cost_total`。
 - **重试策略**：chat 与抽取都是指数退避 + jitter，并尊重 `Retry-After`（上限 30s）；`429/5xx` 才重试，`4xx` 立即失败。
 - **读路径压测**：`python scripts/bench_api.py --url ... --requests 200 --concurrency 10`，输出 p50/p95/p99 和 RPS；不调用模型。
 - **并发聊天压测**：`scripts/stub_llm.py` 提供固定模型响应，`scripts/load_chat.py` 并发打 `/api/chat`。stub + 独立 API 实例的实测（60 请求、8 并发、stub 延迟 20ms）：**0 错误、16.6 RPS、p50 441ms、p95 562ms、p99 778ms**。测试实例要把 `CHAT_RATE_LIMIT` 调高，否则默认 20/min 会在第 20 个请求后 429。
-- **鉴权与限流**：默认单用户模式，设置 `APP_PASSWORD` 后 `/api/*` 需要签名 Cookie（`/api/login`）。`MULTI_TENANT=1` 时切换为邮箱+密码登录：`users` 表、签名 Cookie、`user_id` 行级隔离（论文/任务/会话/文件）。`/api/chat`、`/api/upload`、`/api/repair`、`/api/login`、`/api/register` 按进程滑动窗口限流；设置 `RATE_LIMIT_BACKEND=postgres` 后改用 `rate_limits` 表计数，多 API worker 共享同一额度。
+- **鉴权与限流**：默认单用户模式，设置 `APP_PASSWORD` 后 `/api/*` 需要签名 Cookie（`/api/login`）。`MULTI_TENANT=1` 时切换为邮箱+密码登录：`users` 表、签名 Cookie、`user_id` 行级隔离（论文/任务/会话/文件）。`/api/chat`、`/api/chat/stream`、`/api/upload`、`/api/repair`、`/api/login`、`/api/register` 按进程滑动窗口限流；设置 `RATE_LIMIT_BACKEND=postgres` 后改用 `rate_limits` 表计数，多 API worker 共享同一额度。
 - **多租户**：`MULTI_TENANT=1` 后，`papers/tasks/chat_messages.user_id` 把数据按用户隔离；`guard_sql` 在多篇模式注入 `user_id`，目标表通过 `paper_id IN (SELECT id FROM papers WHERE user_id = …)` 收口。引导账号 `owner@local`，密码取 `ADMIN_PASSWORD`/`APP_PASSWORD`，都没有则启动时生成一次并打到日志。用户管理用 CLI：`python -m qgent.users add/list/set-password`。自助注册有两种入口：`REGISTRATION_INVITE_CODE` 是可用无限次的总码；更细粒度的邀请（一次性、绑定邮箱、带有效期）用 `python -m qgent.users invite add [--email x] [--uses N] [--days N]` 生成，`invite list` 查看用量。注册接口 `POST /api/register` 在同一事务里消耗邀请并创建用户，邮箱唯一冲突会回滚邀请次数；留空且没有可用邀请时只能由管理员开户。owner（id=1）继续使用仓库根下的旧文件目录，新用户使用 `pdfs/u<id>/`、`parsed/u<id>/`、`runs/u<id>/`。
 - **上传校验**：大小上限、`%PDF-` magic bytes、SHA-256 去重；重复文件直接生成一条 `done` 任务，不再重抽。旧库升级后跑一次 `python -m qgent.backfill` 回填历史论文的哈希，否则第一次重复上传仍会解析一次。
 - **可终止的入库**：卡片在 `queued` / `parsing` / `extracting` 阶段点叉号会弹确认；确认后杀掉 MinerU/抽取子进程树，删除本次上传的 PDF、`parsed/<stem>/`、`runs/<stem>/` 和任务行。抽取是最后一次性提交，杀在中途不会留下半篇论文；如果提交刚好赢了竞态，数据会保留、任务标 `done`（「取消来迟」）。已入库的论文不受影响；补全任务不可终止。
@@ -462,9 +468,9 @@ npm run test:e2e
 
 必须在**仓库根目录**运行（依赖相对路径的 `init.sql` / `content_tree.json`），并且数据库里要有名为 **`qgent` 的角色**——测试脚本会 `GRANT ALL ON SCHEMA pipeline_check TO qgent`，角色名是硬编码的。如果你的 `POSTGRES_USER` 不是 `qgent`，改一下 `test_pipeline_e2e.py:262` 或建一个同名角色。
 
-> 注意：`chat_agent.py` 除 SQL guard 外**没有测试覆盖**——guard 有自己的 20 个用例（`test_sql_guard.py`），但它的测试自己就写着「这不等于网关绝对安全：场景三、四的漏洞当初也是全绿通过」。引用校验、相似度地板、ReAct 循环仍然没有回归护栏，而问答链路的入口是 `chat_agent.py`。
+> 注意：`chat_agent.py` 的 ReAct 循环、引用校验与相似度地板仍没有回归护栏。guard 有自己的 20 个用例（`test_sql_guard.py`），但它的测试自己就写着「这不等于网关绝对安全：场景三、四的漏洞当初也是全绿通过」；`tests/test_chat_stream.py` 覆盖的是 SSE 事件顺序与错误映射，用的是假 Session，并不执行真实 Agent。
 
-前端另有 Vitest 单测（引用解析、任务阶段、Markdown/引用徽章渲染）和 Playwright e2e（文献库、PDF 渲染、stub 聊天的表格/公式/引用、模式切换），命令见上。
+前端另有 Vitest 单测（引用解析、任务阶段、Markdown/引用徽章渲染、SSE 事件流解析、PDF 页码定位）和 Playwright e2e（文献库、PDF 渲染、stub 聊天的表格/公式/引用、模式切换），命令见上。
 
 后端 CI（`.github/workflows/backend.yml`）带一个 pgvector 服务，跑 ruff、`pytest`（含 `tests/test_tenant_api.py`：真实 Postgres 上验证登录、跨用户 404、scratch schema 清理）和 `test_sql_guard.py`。`test_pipeline_e2e.py` 需要仓库根目录的 `content_tree.json`，仍在本地跑。
 
@@ -474,7 +480,7 @@ npm run test:e2e
 
 **任务队列用 Postgres，不用 Redis/Celery。** `tasks` 表 + `FOR UPDATE SKIP LOCKED` 已经具备持久化、原子认领和崩溃重排；任务状态和论文数据在同一个事务域里，不需要维护两套一致性。代价是吞吐上限低于专用队列——当前规模是每天几十篇，离上限很远。触发迁移的信号：队列延迟持续到分钟级，或 worker 需要扩到十位数。
 
-**每用户串行、全局有界并行。** 解析吃内存（单篇约 6 GB），抽取吃 API；同一用户的 ingest 用 advisory lock 串行，不同用户之间由 `PARSE_CONCURRENCY` / `EXTRACT_CONCURRENCY` 限制总并发。这样多用户不会互相拖慢到不可用，也不会把机器内存打爆。
+**每用户串行、全局有界并行。** 解析吃内存（单篇约 6 GB），抽取吃 API；同一用户的 ingest 用 advisory lock 串行，不同用户之间由 `PARSE_CONCURRENCY` / `EXTRACT_CONCURRENCY` 限制总并发。`WORKER_TASK_CONCURRENCY` 只决定一个 worker 进程内能同时跑几个任务（默认 1），不改变这两道上限，所以它只能填满空闲，不会把内存或 RPM 翻倍。
 
 **多租户隔离分三层。** 数据库行（`user_id` + 每用户查询条件）、文件目录（`pdfs/u<id>/`）、模型写的 SQL（`guard_sql` 注入 `user_id` 和 `paper_id IN (...)` 兜底）。跨用户访问在 API 层直接 404，集成测试覆盖。
 
@@ -500,7 +506,7 @@ npm run test:e2e
 
 **相似度地板 `0.35` 是标定值。** 它是在实测分布的空隙里取的（真实命中落在 0.45–0.55，论文没写这个主题的问题最高约 0.33），所以它**绑定当前的嵌入模型**——换 embedding 模型必须重新标定，否则「未找到相关信息」要么失效、要么频繁误报。
 
-**写侧串行，一篇论文十几分钟。** 实测每次 LLM 调用 25–35 秒，单篇（Attention 规模）约 11 分钟，20 篇约 3.8 小时，95% 是串行等待。表与表、批与批之间没有依赖，是最好摘的优化果子。
+**写侧的单次调用仍是 25–35 秒。** 一篇文章有 17–51 次 LLM 调用，串行时单篇约 11 分钟、20 篇约 3.8 小时，95% 是等待。现在表调用与文本批次会并发（`EXTRACT_CALL_CONCURRENCY` 默认 4），墙钟时间随调用批次下降，但单次调用的延迟和 `LLM_REQUESTS_PER_MINUTE` 的全局速率仍决定下限；把并发开大不会突破 RPM。
 
 **并发上传会在全局锁上排队。** `parse_pdf.py` 扫描整个 `./pdfs` 目录，而 Web 上传不传具体文件；如果不串行，同一篇 PDF 会被两个 MinerU 实例各解析一遍，还互相 CPU 争用（实测单篇从 2 分 41 秒涨到 24–30 分钟）。现在 ingest/repair 用 Postgres advisory lock 串行化，第二个任务显示 `queued`，不会重复解析。
 
