@@ -12,7 +12,15 @@
     "future_work",
     "checklist",
     "assumption",
-    "changelog"
+    "changelog",
+    "theoretical_result",
+    "limitation",
+    "funding_acknowledgement",
+    "data_availability_statement",
+    "position",
+    "acknowledgement",
+    "author_contributions",
+    "competing_interests"
   ],
   "aliases": {
     "architecture_proposal": "model_proposal",

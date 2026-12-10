@@ -63,6 +63,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -81,11 +82,14 @@ SCHEMA = "pipeline_check"
 
 def make_client(
     *,
+    fail_metadata=False,
     fail_batches=(),
     fail_all_text=False,
     drop_labels_for=(),
     fail_tables=(),
     fail_all_tables=False,
+    empty_answers_for=(),
+    metadata_log=None,
     labels=None,
     underreport_tables=False,
     latex_json=False,
@@ -94,11 +98,21 @@ def make_client(
 ):
     """Stub LLMClient answering the three prompt shapes, with injected faults.
 
+    fail_metadata      the paper stage's single call raises LLMError: there is
+                       no paper row to key children to, so nothing may be
+                       written and the run must exit like any other stage whose
+                       every call failed
     fail_batches       1-based text batch numbers whose call raises LLMError
     fail_all_text      every text batch raises LLMError
     drop_labels_for    batch-local block ids answered without any chunk_types
     fail_tables        1-based table call numbers whose call raises LLMError
     fail_all_tables    every table call raises LLMError
+    empty_answers_for  1-based table call numbers answered with no records at
+                       all: the model read the table and found nothing
+                       measurable in it, which outranks the row-count
+                       heuristic and must not be reported as a loss
+    metadata_log       list the paper stage appends to when it is called, so a
+                       run that is supposed to skip that stage can prove it did
     labels             batch-local block id -> the chunk_types to answer with,
                        replacing the default ["model_proposals"]
     underreport_tables answer each table with only half its data rows, the
@@ -145,12 +159,19 @@ def make_client(
             if not latex_json or needle is None:
                 return value
             text = json.dumps(value)
-            assert needle in text, needle
+            if needle not in text:
+                # An empty table has no row to carry the malformed escape; the
+                # other tables in the run still exercise json_repair.
+                return value
             text = text.replace(needle, needle[:-1] + chr(92) + 'alpha"')
             return p.parse_json_response(text, expect)
 
         def chat_json(self, system, user, expect):
             if expect == "object":
+                if metadata_log is not None:
+                    metadata_log.append(user)
+                if fail_metadata:
+                    raise p.LLMError("simulated API failure (paper stage)")
                 return self._answer(
                     {
                         "title": self._titled(user),
@@ -167,7 +188,13 @@ def make_client(
                     raise p.LLMError(
                         f"simulated API failure (table {self.table})"
                     )
-                rows = table_rows_in_prompt(user)
+                if self.table in empty_answers_for:
+                    return self._answer(
+                        {"records": [], "special_rules_report": {}}, expect
+                    )
+                table = user.split("TABLE:", 1)[-1]
+                ledger = p.classify_table(table)
+                rows = len(ledger.data_rows)
                 if underreport_tables:
                     rows //= 2
                 return self._answer(
@@ -177,6 +204,11 @@ def make_client(
                                 "task": "MT",
                                 "dataset": "EN-DE",
                                 "model_name": f"base-{self.table}-{i}",
+                                "source_row": (
+                                    ledger.data_rows[i].get("signature")
+                                    if i < len(ledger.data_rows)
+                                    else f"row-{self.table}-{i}"
+                                ),
                                 "metric": (
                                     "Win Rate"
                                     if win_rate_rows
@@ -235,10 +267,18 @@ def table_rows_in_prompt(user):
     return p.count_table_data_rows(table) or 1
 
 
+def _off_journal(argv):
+    """Keep test runs from writing journals that a later run would replay."""
+    argv = list(argv)
+    if "--no-journal" not in argv:
+        argv.append("--no-journal")
+    return argv
+
+
 def run_main(argv):
     """Call main() with its console output suppressed."""
     with contextlib.redirect_stdout(io.StringIO()):
-        return p.main(argv)
+        return p.main(_off_journal(argv))
 
 
 def run_main_capturing(argv):
@@ -249,7 +289,7 @@ def run_main_capturing(argv):
     """
     buffer = io.StringIO()
     with contextlib.redirect_stdout(buffer):
-        code = p.main(argv)
+        code = p.main(_off_journal(argv))
     return code, buffer.getvalue()
 
 
@@ -376,7 +416,9 @@ def main() -> int:
     # The stub answers every table with one record per data row, so a healthy
     # run stores exactly as many experiments as the tables print rows.
     units = p.build_table_units(tree)
-    table_rows = [p.count_table_data_rows(unit.table) or 0 for unit in units]
+    table_rows = [len(p.classify_table(unit.table).data_rows) for unit in units]
+    numeric_unit_index = next(i for i, n in enumerate(table_rows) if n > 0)
+    tables_with_data = sum(1 for n in table_rows if n > 0)
     expected_experiments = sum(table_rows)
     results["expected_experiments"] = expected_experiments
 
@@ -388,6 +430,38 @@ def main() -> int:
     results["experiments_after_total_table_failure"] = checker.fetchone()[0]
     checker.execute("SELECT count(*) FROM text_chunks")
     results["chunks_after_total_table_failure"] = checker.fetchone()[0]
+
+    # The paper stage is one call, so its failure is the whole stage failing:
+    # exit 3, nothing written, and the reason said out loud.  It used to escape
+    # as an unhandled LLMError -- a traceback and a bare exit 1 -- so reaching
+    # this scenario at all is part of the test: an escaping exception would end
+    # the suite here instead of setting a result.
+    checker.execute("SELECT count(*) FROM experiments")
+    experiments_before_paper_failure = checker.fetchone()[0]
+    checker.execute("SELECT count(*) FROM papers")
+    papers_before_paper_failure = checker.fetchone()[0]
+    # Logging goes to stderr through a handler bound on the first main() call,
+    # so redirecting sys.stderr now would capture nothing; a handler on the
+    # pipeline's own logger is the only way to read what it says.
+    paper_stage_log = io.StringIO()
+    log_handler = logging.StreamHandler(paper_stage_log)
+    p.LOG.addHandler(log_handler)
+    try:
+        p.LLMClient = make_client(fail_metadata=True)
+        results["exit_paper_stage_failed"] = run_main(write_argv + ["--replace"])
+    finally:
+        p.LOG.removeHandler(log_handler)
+    results["paper_stage_names_cause"] = (
+        "the paper stage returned no metadata" in paper_stage_log.getvalue()
+    )
+    checker.execute("SELECT count(*) FROM experiments")
+    results["experiments_survive_paper_stage_failure"] = (
+        checker.fetchone()[0] == experiments_before_paper_failure
+    )
+    checker.execute("SELECT count(*) FROM papers")
+    results["papers_survive_paper_stage_failure"] = (
+        checker.fetchone()[0] == papers_before_paper_failure
+    )
 
     # One table fails: the rest of the paper is still extracted.
     p.LLMClient = make_client(fail_tables={1})
@@ -408,8 +482,58 @@ def main() -> int:
 
     # ...and the per-table check itself reports both counts (its LOG.warning
     # goes to stderr, so it is exercised directly rather than via stdout).
-    unit_check = p.check_table_rows(units[0], 1)
+    unit_check = p.check_table_rows(units[numeric_unit_index], 1)
     results["unit_check_warned"] = unit_check["warned"]
+
+    # A table the model reads and answers with no records at all is *not* a
+    # loss, even though it prints rows: a sample dump, a checklist and a theory
+    # table all look exactly like a table whose rows went missing.  The empty
+    # answer is the model's verdict and it outranks the count heuristic, which
+    # would otherwise call every one of them a gap.
+    p.LLMClient = make_client(empty_answers_for={1})
+    calls["empty_answer"] = run_main(write_argv + ["--replace"])
+    checker.execute("SELECT status, extraction_report ->> 'lost_total' FROM papers")
+    results["status_after_empty_answer"], empty_lost = checker.fetchone()
+    results["lost_total_after_empty_answer"] = int(empty_lost or 0)
+    checker.execute(
+        "SELECT jsonb_array_length(extraction_report -> 'tables_read_empty')"
+        " FROM papers"
+    )
+    results["tables_read_empty"] = checker.fetchone()[0]
+    checker.execute("SELECT count(*) FROM experiments")
+    results["experiments_after_empty_answer"] = checker.fetchone()[0]
+    results["empty_answer_not_warned"] = not p.check_table_rows(
+        units[0], 0, answered_empty=True
+    )["warned"]
+    # A four-row table answering with nothing is unremarkable; the counter that
+    # flags the interesting ones has to stay at zero for it.
+    checker.execute(
+        "SELECT extraction_report -> 'notes' ->> 'tables_empty_suspicious'"
+        " FROM papers"
+    )
+    results["suspicious_empty_small"] = int(checker.fetchone()[0] or 0)
+
+    # The 20-row table answering with nothing is a different matter: the
+    # verdict is still the model's to make, but someone should be told, because
+    # a table that size is where real numbers live.
+    p.LLMClient = make_client(empty_answers_for={3})
+    calls["suspicious_empty"] = run_main(write_argv + ["--replace"])
+    checker.execute("SELECT status FROM papers")
+    results["status_after_suspicious_empty"] = checker.fetchone()[0]
+    checker.execute(
+        "SELECT extraction_report -> 'notes' ->> 'tables_empty_suspicious'"
+        " FROM papers"
+    )
+    results["suspicious_empty_big"] = int(checker.fetchone()[0] or 0)
+    checker.execute("SELECT count(*) FROM experiments")
+    results["experiments_after_suspicious_empty"] = checker.fetchone()[0]
+
+    # ...and an audit -- which has no model call, so it cannot reach that
+    # verdict -- must not re-report the table the run already dismissed.
+    calls["empty_answer_audit"] = run_main(write_argv + ["--audit-db"])
+    checker.execute("SELECT status, extraction_report ->> 'lost_total' FROM papers")
+    results["status_after_empty_answer_audit"], empty_lost = checker.fetchone()
+    results["lost_total_after_empty_answer_audit"] = int(empty_lost or 0)
     results["unit_check_rows"] = unit_check["table_data_rows"]
     results["unit_check_lost"] = unit_check["lost_rows"]
     # a theoretical table answered with nothing stays silent
@@ -667,6 +791,126 @@ def main() -> int:
     checker.execute("SELECT count(*) FROM text_chunks")
     results["chunks_after_resume_replace"] = checker.fetchone()[0]
 
+    # --- a re-cased title is the same paper --------------------------------- #
+    # The model re-cases and re-punctuates the title it reads, so asking for a
+    # paper by a spelling the row does not have is the normal case, not an odd
+    # one -- paper 10 in the real database is spelled in caps in its tree and
+    # in title case in its row.  The run must recognise it: reading it as new
+    # would extract the whole paper again and insert a second paper row with
+    # the rows split across the two.
+    checker.execute("SELECT title FROM papers")
+    fixture_title = checker.fetchone()[0]
+    checker.execute("UPDATE papers SET title = %s", (fixture_title.upper(),))
+    p.LLMClient = make_client()  # answers with the content tree's spelling
+    calls["recased_title_resume"] = run_main(write_argv + ["--resume"])
+    checker.execute("SELECT count(*) FROM papers")
+    results["papers_after_recased_resume"] = checker.fetchone()[0]
+    checker.execute("SELECT count(*) FROM experiments")
+    results["experiments_after_recased_resume"] = checker.fetchone()[0]
+    checker.execute("SELECT title FROM papers")
+    results["recased_title_untouched"] = checker.fetchone()[0] == fixture_title.upper()
+    checker.execute("UPDATE papers SET title = %s", (fixture_title,))
+
+    # --- a resume that needs nothing from the model ------------------------- #
+    # Topping up a paper does not need its metadata read again: the row is
+    # already there, so the title it holds is all the write path wanted.  The
+    # stage list is the caller's to choose, and the proof that it was skipped is
+    # that the metadata call never happened.
+    metadata_log = []
+    p.LLMClient = make_client(metadata_log=metadata_log)
+    calls["text_only_resume"] = run_main(
+        write_argv + ["--resume", "--stages", "experiments", "text"]
+    )
+    results["metadata_calls_on_text_only_resume"] = len(metadata_log)
+    checker.execute("SELECT count(*) FROM experiments")
+    results["experiments_after_text_only_resume_stages"] = checker.fetchone()[0]
+    checker.execute("SELECT count(*) FROM papers")
+    results["papers_after_text_only_resume_stages"] = checker.fetchone()[0]
+
+    # --- one unit may be read twice, then not again ------------------------- #
+    # A table the model keeps failing on fails for the same reason every time,
+    # and each attempt is a paid call.  The first read is the import, the second
+    # is one repair; after that the unit is left alone -- still in the report,
+    # no longer retried -- rather than billing the same failure forever.
+    #
+    # The repair exits 3 because its only call failed: the API looks dead.  What
+    # it may not do is abandon the run, which is what a first import does there:
+    # the rows already stored are fine, and the failure has to be recorded or
+    # the second read would never be counted.
+    p.LLMClient = make_client(fail_tables={1})
+    calls["exhaust_import"] = run_main(write_argv + ["--replace"])
+    p.LLMClient = make_client(fail_tables={1})
+    calls["exhaust_repair"] = run_main(write_argv + ["--resume"])
+    checker.execute("SELECT extraction_report -> 'lost' -> 0 ->> 'attempts' FROM papers")
+    results["attempts_after_second_read"] = int(checker.fetchone()[0] or 0)
+    p.LLMClient = make_client()  # would answer perfectly, if it were asked
+    calls["exhaust_third"] = run_main(write_argv + ["--resume"])
+    checker.execute("SELECT count(*) FROM experiments")
+    results["experiments_after_exhausted"] = checker.fetchone()[0]
+    checker.execute("SELECT extraction_report -> 'lost' -> 0 ->> 'attempts' FROM papers")
+    results["attempts_after_third_run"] = int(checker.fetchone()[0] or 0)
+    checker.execute("SELECT extraction_report -> 'notes' ->> 'units_exhausted' FROM papers")
+    results["units_exhausted_reported"] = int(checker.fetchone()[0] or 0)
+
+    # --- a table stored in part: the report drives the repair --------------- #
+    # The model answers every table with half its rows.  The paper is imported
+    # anyway -- the rows that arrived are good -- but it may not call itself
+    # complete, and the table that lost rows has to be named somewhere, because
+    # it has rows: every check based on evidence paths considers it done.
+    p.LLMClient = make_client(underreport_tables=True)
+    calls["partial_import"] = run_main(write_argv + ["--replace"])
+    checker.execute("SELECT status FROM papers")
+    results["status_after_partial_import"] = checker.fetchone()[0]
+    checker.execute("SELECT extraction_report ->> 'lost_total' FROM papers")
+    results["lost_total_after_partial_import"] = int(checker.fetchone()[0] or 0)
+    checker.execute("SELECT extraction_report -> 'lost' -> 0 ->> 'reason' FROM papers")
+    results["partial_reason"] = checker.fetchone()[0]
+    checker.execute("SELECT count(*) FROM experiments")
+    experiments_partial = checker.fetchone()[0]
+
+    # The same tree read properly: the halves are read again, and the rows they
+    # left behind are replaced rather than added to, so the paper ends up
+    # exactly as complete as a first-time import would have left it.
+    p.LLMClient = make_client()
+    calls["partial_resume"] = run_main(write_argv + ["--resume"])
+    checker.execute("SELECT status FROM papers")
+    results["status_after_partial_resume"] = checker.fetchone()[0]
+    checker.execute("SELECT extraction_report ->> 'lost_total' FROM papers")
+    results["lost_total_after_partial_resume"] = int(checker.fetchone()[0] or 0)
+    checker.execute("SELECT count(*) FROM papers")
+    results["papers_after_partial_resume"] = checker.fetchone()[0]
+    checker.execute("SELECT count(*) FROM experiments")
+    results["experiments_after_partial_resume"] = checker.fetchone()[0]
+    results["partial_rows_grew"] = (
+        results["experiments_after_partial_resume"] > experiments_partial
+    )
+    checker.execute("SELECT count(*) FROM text_chunks")
+    results["chunks_after_partial_resume"] = checker.fetchone()[0]
+
+    # A fuller picture than the rows can give: the report of a paper whose text
+    # side is fine is still believed when a later run does not look at tables.
+    p.LLMClient = make_client(underreport_tables=True)
+    calls["partial_again"] = run_main(write_argv + ["--replace"])
+    p.LLMClient = make_client()
+    calls["partial_text_only"] = run_main(
+        write_argv + ["--resume", "--stages", "paper", "text"]
+    )
+    checker.execute("SELECT count(*) FROM experiments")
+    results["experiments_after_text_only_resume"] = checker.fetchone()[0]
+    checker.execute("SELECT extraction_report ->> 'lost_total' FROM papers")
+    results["lost_total_after_text_only_resume"] = int(checker.fetchone()[0] or 0)
+
+    # An audit reads the rows and sees what is absent; a table that stored part
+    # of itself is not absent, so the audit cannot judge it and must inherit
+    # the verdict instead of overwriting it with silence.
+    calls["partial_audit"] = run_main(write_argv + ["--audit-db"])
+    checker.execute("SELECT status FROM papers")
+    results["status_after_partial_audit"] = checker.fetchone()[0]
+    checker.execute("SELECT extraction_report ->> 'lost_total' FROM papers")
+    results["lost_total_after_partial_audit"] = int(checker.fetchone()[0] or 0)
+    checker.execute("SELECT extraction_report ->> 'mode' FROM papers")
+    results["mode_after_partial_audit"] = checker.fetchone()[0]
+
     # --- --scan: batch mode over a directory ------------------------------- #
     # Two trees: the fixture's own, whose title the scratch schema already
     # holds, and a paper the scan has never seen.  The first must be skipped
@@ -748,9 +992,15 @@ def main() -> int:
         calls == {
             "write": 0, "replace": 0, "readonly": 0, "resume_base": 0,
             "resume_noop": 0, "resume_partial": 0, "resume_and_replace": 0,
+            "partial_import": 0, "partial_resume": 0, "partial_again": 0,
+            "partial_text_only": 0, "partial_audit": 0,
+            "recased_title_resume": 0,
+            "text_only_resume": 0, "exhaust_import": 0, "exhaust_repair": 3,
+            "exhaust_third": 0,
             "exit_vocab": 0, "exit_vocab_again": 0,
             # the malformed-JSON, non-standard-cell and no-table runs
             "latex_json": 0, "verbatim_values": 0, "win_rate": 0, "no_tables": 0,
+            "empty_answer": 0, "empty_answer_audit": 0, "suspicious_empty": 0,
             "scan": 0,
         }
         and results["papers"] == 1
@@ -779,19 +1029,60 @@ def main() -> int:
         and results["exit_all_tables_failed"] == 3
         and results["experiments_after_total_table_failure"] == expected_experiments
         and results["chunks_after_total_table_failure"] == total_blocks
+        # ...and the paper stage, whose single call is the whole stage: exit 3,
+        # nothing written, and a reason rather than a traceback
+        and results["exit_paper_stage_failed"] == 3
+        and results["paper_stage_names_cause"]
+        and results["experiments_survive_paper_stage_failure"]
+        and results["papers_survive_paper_stage_failure"]
         # a single failed table costs only that table
         and results["exit_one_table_failed"] == 0
         and results["experiments_after_one_failed_table"]
         == expected_experiments - table_rows[0]
         # silently dropping half the rows is warned about, never accepted quietly
         and results["exit_underreported"] == 0
-        and results["underreport_warned_tables"] == len(units)
+        and results["underreport_warned_tables"] == tables_with_data
         and results["underreport_highlighted"]
+        # an empty answer is a verdict, not a shortfall: the paper stays
+        # complete, the table is recorded as read-and-empty, and an audit --
+        # which cannot ask the model -- leaves that verdict alone
+        and results["status_after_empty_answer"] == "done"
+        and results["lost_total_after_empty_answer"] == 0
+        and results["tables_read_empty"] == 1
+        and results["experiments_after_empty_answer"]
+        == expected_experiments - table_rows[0]
+        and results["empty_answer_not_warned"]
+        # a table big enough to hold real numbers, answered empty: still the
+        # model's call, but counted so the log can name it
+        and results["suspicious_empty_small"] == 0
+        and results["status_after_suspicious_empty"] == "done"
+        and results["suspicious_empty_big"] == 1
+        and results["experiments_after_suspicious_empty"]
+        == expected_experiments - table_rows[2]
+        and results["status_after_empty_answer_audit"] == "done"
+        and results["lost_total_after_empty_answer_audit"] == 0
+        # a paper asked for under a spelling its row does not have is the same
+        # paper: no second row, nothing re-extracted, the stored title kept
+        and results["papers_after_recased_resume"] == 1
+        and results["experiments_after_recased_resume"] == expected_experiments
+        and results["recased_title_untouched"]
+        # a resume can drop the paper stage, and then no metadata call is made
+        and results["metadata_calls_on_text_only_resume"] == 0
+        and results["experiments_after_text_only_resume_stages"]
+        == expected_experiments
+        and results["papers_after_text_only_resume_stages"] == 1
+        # twice is the ceiling: the third run leaves the unit alone, keeps it
+        # in the report, and says in the notes that it has stopped trying
+        and results["attempts_after_second_read"] == 2
+        and results["experiments_after_exhausted"]
+        == expected_experiments - table_rows[0]
+        and results["attempts_after_third_run"] == 2
+        and results["units_exhausted_reported"] == 1
         and results["experiments_after_underreport"]
         == sum(rows // 2 for rows in table_rows)
         # the per-table check names the table, the row count and the shortfall
         and results["unit_check_warned"]
-        and results["unit_check_lost"] == table_rows[0] - 1
+        and results["unit_check_lost"] == table_rows[numeric_unit_index] - 1
         # a table that is pure theory is exempt from the empty-answer warning
         and results["theoretical_exempt"] in (True, None)
         # a single failed batch costs exactly its own blocks
@@ -850,6 +1141,28 @@ def main() -> int:
         and results["paper_ids_after_resume_replace"][0] > paper_ids_before[0]
         and results["experiments_after_resume_replace"] == experiments_before
         and results["chunks_after_resume_replace"] == chunks_before
+        # A table whose rows arrived only in part is the case no path-based
+        # check can see: the rows are there.  The run has to say so itself
+        # ('partial', with the affected tables named), and --resume has to be
+        # able to repair it -- reading those tables again and replacing what
+        # they left behind rather than appending to it.
+        and results["status_after_partial_import"] == "partial"
+        and results["lost_total_after_partial_import"] == tables_with_data
+        and results["partial_reason"] == "rows_lost"
+        and experiments_partial < expected_experiments
+        and results["status_after_partial_resume"] == "done"
+        and results["lost_total_after_partial_resume"] == 0
+        and results["papers_after_partial_resume"] == 1
+        and results["partial_rows_grew"]
+        and results["experiments_after_partial_resume"] == expected_experiments
+        and results["chunks_after_partial_resume"] == results["text_chunks"]
+        # ...and a run that never looked at the tables may not drop their
+        # losses from the report: it inherits what it could not re-check.
+        and results["experiments_after_text_only_resume"] < expected_experiments
+        and results["lost_total_after_text_only_resume"] == tables_with_data
+        and results["status_after_partial_audit"] == "partial"
+        and results["lost_total_after_partial_audit"] == tables_with_data
+        and results["mode_after_partial_audit"] == "audit"
         # --scan walks a directory: a paper the database already holds is
         # skipped with "SKIP: 论文已存在" and costs no model call, a paper it does
         # not hold is imported, and a missing or empty directory prints
