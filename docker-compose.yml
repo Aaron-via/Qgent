@@ -50,6 +50,9 @@ services:
       - ./pdfs:/app/pdfs
       - ./parsed:/app/parsed
       - ./runs:/app/runs
+      # MinerU downloads its weights on first parse; keep them across
+      # container recreation instead of downloading ~2 GB again.
+      - hf_cache:/root/.cache/huggingface
     healthcheck:
       test:
         [
@@ -78,4 +81,8 @@ services:
       - ./pdfs:/app/pdfs
       - ./parsed:/app/parsed
       - ./runs:/app/runs
+      - hf_cache:/root/.cache/huggingface
     restart: unless-stopped
+
+volumes:
+  hf_cache:
