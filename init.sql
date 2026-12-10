@@ -116,10 +116,6 @@ CREATE INDEX IF NOT EXISTS idx_papers_created ON papers(created_at DESC, id DESC
 CREATE INDEX IF NOT EXISTS idx_papers_lower_title ON papers(lower(title));
 CREATE INDEX IF NOT EXISTS idx_papers_user_created
     ON papers(user_id, created_at DESC, id DESC);
-CREATE INDEX IF NOT EXISTS idx_tasks_user_state
-    ON tasks(user_id, state, created_at);
-CREATE INDEX IF NOT EXISTS idx_chat_user_thread
-    ON chat_messages(user_id, thread_key, id);
 
 -- Global LLM request budget and per-user token ledger.
 CREATE TABLE IF NOT EXISTS llm_budget (
@@ -177,6 +173,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 CREATE INDEX IF NOT EXISTS idx_tasks_queue ON tasks(state, created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_paper ON tasks(paper_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tasks_user_state
+    ON tasks(user_id, state, created_at);
 
 CREATE TABLE IF NOT EXISTS chat_messages (
     id         BIGSERIAL PRIMARY KEY,
@@ -189,6 +187,8 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_chat_thread ON chat_messages(thread_key, id);
+CREATE INDEX IF NOT EXISTS idx_chat_user_thread
+    ON chat_messages(user_id, thread_key, id);
 
 CREATE OR REPLACE FUNCTION qgent_touch_updated_at() RETURNS trigger AS $$
 BEGIN

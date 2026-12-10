@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import re
 import secrets
@@ -121,15 +122,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 " cookies are signed with a public fallback key"
             )
         if settings.auto_migrate:
-            try:
-                applied = apply_migrations(settings.database_url)
-                if applied:
-                    log().info("migrations applied: %s", ", ".join(applied))
-            except Exception as exc:
-                # The service can still start and report itself unready; a
-                # database that is briefly down must not prevent the shell
-                # from loading.
-                log().warning("migrations failed: %s", exc)
+            # The Postgres image starts a temporary server to run
+            # docker-entrypoint-initdb.d (with TCP disabled), then restarts it.
+            # A fresh container can therefore refuse TCP connections for as
+            # long as the init script runs -- `pg_isready` passes on the
+            # temporary server. Wait up to a minute instead of starting with
+            # an unmigrated schema.
+            applied: list[str] = []
+            for attempt in range(1, 31):
+                try:
+                    applied = apply_migrations(settings.database_url)
+                    break
+                except Exception as exc:
+                    if attempt == 30:
+                        # The service can still start and report itself
+                        # unready; a database that is briefly down must not
+                        # prevent the shell from loading.
+                        log().warning("migrations failed: %s", exc)
+                    elif attempt == 1 or attempt % 5 == 0:
+                        log().info(
+                            "database not ready for migrations (attempt %s): %s",
+                            attempt,
+                            exc,
+                        )
+                    await asyncio.sleep(2)
+            if applied:
+                log().info("migrations applied: %s", ", ".join(applied))
 
         db = Database(
             settings.database_url,
