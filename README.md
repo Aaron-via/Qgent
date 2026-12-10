@@ -469,6 +469,24 @@ npm run test:e2e
 
 ---
 
+## 设计取舍
+
+**任务队列用 Postgres，不用 Redis/Celery。** `tasks` 表 + `FOR UPDATE SKIP LOCKED` 已经具备持久化、原子认领和崩溃重排；任务状态和论文数据在同一个事务域里，不需要维护两套一致性。代价是吞吐上限低于专用队列——当前规模是每天几十篇，离上限很远。触发迁移的信号：队列延迟持续到分钟级，或 worker 需要扩到十位数。
+
+**每用户串行、全局有界并行。** 解析吃内存（单篇约 6 GB），抽取吃 API；同一用户的 ingest 用 advisory lock 串行，不同用户之间由 `PARSE_CONCURRENCY` / `EXTRACT_CONCURRENCY` 限制总并发。这样多用户不会互相拖慢到不可用，也不会把机器内存打爆。
+
+**多租户隔离分三层。** 数据库行（`user_id` + 每用户查询条件）、文件目录（`pdfs/u<id>/`）、模型写的 SQL（`guard_sql` 注入 `user_id` 和 `paper_id IN (...)` 兜底）。跨用户访问在 API 层直接 404，集成测试覆盖。
+
+**同一篇论文不在用户之间共享。** 技术上可以复制或硬链接已解析结果省一次解析，但论文库是私人数据，默认不共享。
+
+**LLM 限额放在 Postgres。** 全局 RPM 用 `llm_budget` 行锁，token 账本用 `llm_calls`；多进程共享，重启不丢。等 Redis 确实进入架构再考虑迁移。
+
+**限流默认进程内，可切 Postgres。** 单进程部署零依赖；`RATE_LIMIT_BACKEND=postgres` 时用 `rate_limits` 表，多 API worker 共享同一额度。
+
+**没有上 K8s / 微服务。** 单机 + Docker Compose 足够当前规模；拆服务会把“一次解析一个事务”变成分布式事务问题，收益为负。具体触发条件写在《规模化改造方案》里。
+
+---
+
 ## 已知坑
 
 **MinerU 必须用 `mineru-kit parse`，不能用 `mineru parse`。**
