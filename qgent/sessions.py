@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from typing import Any
 
 from psycopg2.extras import Json
@@ -177,7 +178,11 @@ class ChatSession:
             # written; the next question just loses this round's context.
             log().warning("could not persist chat history: %s", exc)
 
-    def ask(self, message: str) -> dict[str, Any]:
+    def ask(
+        self,
+        message: str,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         with self.lock:
             # The per-process lock is not enough once there are two API
             # workers. The advisory lock serialises one thread across every
@@ -188,7 +193,7 @@ class ChatSession:
             with self.conn.cursor() as cur:
                 cur.execute("SELECT pg_advisory_lock(hashtext(%s))", (lock_name,))
             try:
-                reply = self.agent.ask(message)
+                reply = self.agent.ask(message, on_event=on_event)
                 citations = self.agent.last_citations
                 # Persist before releasing the lock: the next question, in
                 # this or another worker, must see this round's history.
@@ -202,7 +207,11 @@ class ChatSession:
                 except Exception:
                     pass
 
-            return {"reply": reply, "citations": citations}
+            return {
+                "reply": reply,
+                "citations": citations,
+                "sources": self.agent.last_sources,
+            }
 
     def close(self) -> None:
         try:

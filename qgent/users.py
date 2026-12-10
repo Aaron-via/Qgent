@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import secrets
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from psycopg2 import errors as pg_errors
 
@@ -192,7 +192,7 @@ class InviteRepo:
         days: int | None = None,
     ) -> Invite:
         expires_at = (
-            datetime.now(timezone.utc) + timedelta(days=days)
+            datetime.now(UTC) + timedelta(days=days)
             if days
             else None
         )

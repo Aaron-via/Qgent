@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import queue
 import re
 import secrets
 import threading
@@ -12,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from psycopg2 import errors as pg_errors
 from pydantic import BaseModel
@@ -748,6 +750,96 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception as exc:
             sessions.drop(user.id, body.paper_id)
             raise HTTPException(status_code=500, detail=f"问答失败：{exc}") from None
+
+    @app.post("/api/chat/stream")
+    def chat_stream(request: Request, body: ChatRequest) -> StreamingResponse:
+        """Same answer as /api/chat, delivered as server-sent events.
+
+        Events: start, step, delta, tool, tool_result, final, error. The
+        synchronous agent runs in a worker thread so the response can flush
+        deltas as they arrive; `final` carries the authoritative reply and
+        citations (the streamed text is a preview).
+        """
+        rate_limit(request, "chat", settings.chat_rate_limit)
+        user = current_user(request)
+        message = body.message.strip()
+        if not message:
+            raise HTTPException(status_code=400, detail="消息不能为空")
+
+        sessions: SessionManager = state(request).sessions
+        events: queue.Queue[dict[str, Any]] = queue.Queue()
+
+        def emit(kind: str, payload: dict[str, Any]) -> None:
+            events.put({"type": kind, **payload})
+
+        def run() -> None:
+            try:
+                session = sessions.get(user.id, body.paper_id)
+                result = session.ask(message, on_event=emit)
+                events.put({"type": "final", **result})
+            except LookupError as exc:
+                events.put(
+                    {"type": "error", "detail": str(exc), "status": 404}
+                )
+            except SessionUnavailable as exc:
+                events.put(
+                    {"type": "error", "detail": str(exc), "status": 503}
+                )
+            except DatabaseUnavailable as exc:
+                events.put(
+                    {
+                        "type": "error",
+                        "detail": f"数据库不可用：{exc}",
+                        "status": 503,
+                    }
+                )
+            except QuotaExceeded as exc:
+                events.put(
+                    {"type": "error", "detail": str(exc), "status": 429}
+                )
+            except ca.ChatError as exc:
+                events.put(
+                    {
+                        "type": "error",
+                        "detail": f"模型调用失败：{exc}",
+                        "status": 502,
+                    }
+                )
+            except Exception as exc:
+                sessions.drop(user.id, body.paper_id)
+                events.put(
+                    {
+                        "type": "error",
+                        "detail": f"问答失败：{exc}",
+                        "status": 500,
+                    }
+                )
+
+        threading.Thread(target=run, daemon=True).start()
+
+        def generate():
+            # Comment frames are ignored by EventSource/fetch parsers; they
+            # keep proxies from closing a stream while a model call runs.
+            yield ": connected\n\n"
+            while True:
+                try:
+                    item = events.get(timeout=15)
+                except queue.Empty:
+                    yield ": ping\n\n"
+                    continue
+                yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
+                if item.get("type") in ("final", "error"):
+                    break
+
+        return StreamingResponse(
+            generate(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+                "Connection": "keep-alive",
+            },
+        )
 
     @app.get("/api/usage")
     def usage(request: Request) -> dict[str, Any]:

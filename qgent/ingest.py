@@ -649,6 +649,11 @@ def run_ingest(
             str(settings.extract_max_tokens),
             "--concurrency",
             str(settings.extract_call_concurrency),
+            # Per-user on-disk response cache: repeat runs of the same paper
+            # cost nothing, while another user's cached answers are never in
+            # reach (the directory prefix is the same boundary as pdfs/).
+            "--cache-dir",
+            str(settings.user_runs_dir(prefix) / "llm_cache"),
             "--user-id",
             str(user_id),
         ]
@@ -786,6 +791,8 @@ def run_repair(
                 str(settings.extract_max_tokens),
                 "--concurrency",
                 str(settings.extract_call_concurrency),
+                "--cache-dir",
+                str(settings.user_runs_dir(prefix) / "llm_cache"),
                 "--user-id",
                 str(user_id),
             ],

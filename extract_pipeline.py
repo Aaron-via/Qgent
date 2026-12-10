@@ -164,6 +164,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
 
 from table_rows import Ledger, classify_table, normalise as normalise_row
 
+from qgent.llm_cache import ResponseCache, cache_key
 from qgent.retry import delay_for, retry_after_seconds
 
 # Imported separately so that a missing optional package cannot mask the
@@ -1075,6 +1076,7 @@ class LLMClient:
         enable_thinking: bool | None = None,
         before_request: Callable[[], None] | None = None,
         on_usage: Callable[[Any], None] | None = None,
+        cache: ResponseCache | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -1085,6 +1087,7 @@ class LLMClient:
         self.enable_thinking = enable_thinking
         self.before_request = before_request
         self.on_usage = on_usage
+        self.cache = cache
 
         # The SDK resolves the compatible-mode endpoint from this module-level
         # global; there is no per-call override, so --base-url is applied here.
@@ -1108,6 +1111,21 @@ class LLMClient:
         if self.enable_thinking is not None:
             kwargs["extra_body"] = {"enable_thinking": self.enable_thinking}
 
+        entry_key: str | None = None
+        if self.cache is not None:
+            entry_key = cache_key(
+                model=self.model,
+                system=system,
+                user=user,
+                temperature=0.0,
+                max_tokens=self.max_tokens,
+                extra=kwargs.get("extra_body"),
+            )
+            hit = self.cache.get(entry_key)
+            if hit is not None:
+                LOG.debug("LLM cache hit %s", entry_key[:12])
+                return hit
+
         if self.before_request is not None:
             self.before_request()
 
@@ -1123,6 +1141,10 @@ class LLMClient:
                 if status == 200:
                     content = _completion_text(response)
                     if content is not None:
+                        if entry_key is not None and self.cache is not None:
+                            self.cache.put(
+                                entry_key, content, model=self.model
+                            )
                         if self.on_usage is not None:
                             try:
                                 self.on_usage(
@@ -6014,6 +6036,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              f"every call; this only overlaps the waiting",
     )
     parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=None,
+        help="directory for cached completions, keyed by model + full prompt "
+             "(default: $LLM_CACHE_DIR or runs/llm_cache). Skipped by "
+             "--replace, whose purpose is to ask the model again",
+    )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="do not read or write the LLM response cache for this run",
+    )
+    parser.add_argument(
         "--min-chars",
         type=int,
         default=DEFAULT_MIN_TEXT_CHARS,
@@ -6270,6 +6305,20 @@ def validate_args(args: argparse.Namespace) -> str | None:
     return None
 
 
+def log_cache_stats() -> None:
+    """Report hit/miss counts for every cache opened during this run."""
+    for root, cache in _CACHES.items():
+        stats = cache.stats()
+        if stats["hits"] or stats["misses"]:
+            LOG.info(
+                "LLM cache %s: %d hits, %d misses (%.0f%% hit rate)",
+                root,
+                stats["hits"],
+                stats["misses"],
+                100.0 * stats["hits"] / (stats["hits"] + stats["misses"]),
+            )
+
+
 def main(argv: list[str] | None = None) -> int:
     configure_stdio()
     logging.basicConfig(
@@ -6289,7 +6338,9 @@ def main(argv: list[str] | None = None) -> int:
     # Batch mode walks the directory and calls run_pipeline once per tree; the
     # single-file mode below is the same function called once.
     if args.scan:
-        return run_scan(args)
+        code = run_scan(args)
+        log_cache_stats()
+        return code
 
     assert args.input is not None  # validate_args guarantees it
     try:
@@ -6298,7 +6349,9 @@ def main(argv: list[str] | None = None) -> int:
         LOG.error("Cannot read %s: %s", args.input, exc)
         return 2
 
-    return run_pipeline(tree, args)
+    code = run_pipeline(tree, args)
+    log_cache_stats()
+    return code
 
 
 def journal_path_for(args: argparse.Namespace) -> Path | None:
@@ -6511,6 +6564,32 @@ def _llm_hooks(args: argparse.Namespace):
     return hooks
 
 
+_CACHES: dict[str, ResponseCache] = {}
+
+
+def _response_cache(args: argparse.Namespace) -> ResponseCache | None:
+    """One cache per process, shared by every paper in a --scan.
+
+    Disabled by --no-cache and by --replace: replacing an extraction exists
+    precisely to ask the model again, so serving a stored answer would defeat
+    the flag. Entries are keyed by model + full prompt, so a changed prompt,
+    vocabulary snapshot or max_tokens misses rather than returning stale text.
+    """
+    if getattr(args, "no_cache", False) or getattr(args, "replace", False):
+        return None
+    root = (
+        getattr(args, "cache_dir", None)
+        or os.getenv("LLM_CACHE_DIR")
+        or Path("runs") / "llm_cache"
+    )
+    resolved = str(Path(root).resolve())
+    cache = _CACHES.get(resolved)
+    if cache is None:
+        cache = _CACHES[resolved] = ResponseCache(root)
+        LOG.info("LLM response cache: %s", resolved)
+    return cache
+
+
 def run_pipeline(tree: dict[str, Any], args: argparse.Namespace) -> int:
     """Extract one content tree and, with --write-db, import it.
 
@@ -6615,6 +6694,7 @@ def run_pipeline(tree: dict[str, Any], args: argparse.Namespace) -> int:
         enable_thinking=args.enable_thinking,
         before_request=before_request,
         on_usage=on_usage,
+        cache=_response_cache(args),
     )
     LOG.info("Using model %s at %s", args.model, args.base_url)
 

@@ -39,7 +39,7 @@ class Settings(BaseSettings):
     embedding_model: str = "qwen3.7-text-embedding-flash"
     # 0 = disabled. Shared by chat and extraction across every worker.
     llm_requests_per_minute: int = 30
-    max_daily_tokens_per_user: int = 500_000
+    max_daily_tokens_per_user: int = 10_000_000
     # Price per million tokens; 0 means "record tokens but not money".
     llm_input_cost_per_million: float = 0.0
     llm_output_cost_per_million: float = 0.0
@@ -87,6 +87,11 @@ class Settings(BaseSettings):
     slot_wait_timeout: int = 3600
     embed_worker: bool = True
     worker_poll_seconds: float = 1.0
+    # Tasks one worker process may run at once. 1 keeps the old strictly
+    # serial behaviour; 2+ lets a parse (CPU) overlap an extraction (network
+    # waits) across different users. Per-user advisory locks and the parse/
+    # extract slot caps still apply, so this only fills otherwise idle time.
+    worker_task_concurrency: int = 1
 
     # -- agent ------------------------------------------------------------
     max_sessions: int = 8

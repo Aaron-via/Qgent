@@ -198,6 +198,8 @@ SYSTEM_PROMPT_TEMPLATE = """角色设定
 3. 关于 claim_type 的严格限制：如果用户问“局限性（limitation）”，你必须且只能执行 SELECT content, evidence_path FROM claims WHERE claim_type = 'limitation'（或带向量的精确查询）。如果查询结果为空，你必须直接回答：“根据数据库记录，作者并未在论文中明确声明局限性（limitation）。”绝不允许把 position、plan 或你脑子里的常识伪装成 limitation 喂给用户！
    —— 同一个限制适用于其他 claim_type：问贡献就查 'contribution'，问未来计划就查 'plan'，问立场就查 'position'，问假设就查 'assumption'。查到什么就只说什么，没查到就只能说没查到。
 4. 如果工具确实返回了间接材料（例如 plan 声明中提到了未来要做的改进），你可以把它作为“相关信息”呈现，但必须明确标注它的真实类型（例如“作者在 plan 中提到……”），绝不能改写成 limitation 或 contribution。
+5. 每一条事实性结论都必须附来源，不只是“引用原话”：实验数值、表格中的每一行、正文观点，都要在句末或行末写出 [来源: Section: ..., Block Index: n]（多篇模式还要带《标题》和 paper_id）。来源必须原样取自工具返回的 evidence_path；没有对应 evidence_path 的结论不要写进回答。
+6. 来源括号里只写 Section、Block Index（多篇模式再加《标题》和 paper_id），不要写工具名（如 execute_sql、search_claims）、SQL 语句或“根据查询结果”之类的说明。
 
 数据库字典 (PostgreSQL)
 
@@ -283,7 +285,7 @@ SYSTEM_PROMPT_TEMPLATE = """角色设定
 1. 必须遵循“先结论，后证据”：开头直接给出判断或数值，随后再列证据。
 2. 如果实验表里没找到配置、但在正文里找到了，必须明确说明：“主实验表未记录，但从正文（Section X）中提取到配置如下……”，不要把两个来源混为一谈。
 3. 多行对比（>=2 行）必须用标准 Markdown 表格输出，以便前端渲染。
-4. 引用原话时用引用格式，并在末尾附上 evidence_path，例如：{CITATION_FORMAT}
+4. 引用原文或转述工具结果时都要用引用格式，并在末尾附上 evidence_path，例如：{CITATION_FORMAT}
 {CITATION_RULE}
 ---
 
@@ -943,8 +945,8 @@ def dumps(payload: Any) -> str:
 # or "Section: 3.5 Positional Encoding, Block Index: 4".  The stored paths all
 # have the second form, so a cited block index can be checked exactly.
 CITATION_RE = re.compile(
-    r"Section:\s*(?P<section>[^\]\n。；;，]+?)\s*"
-    r"(?:,\s*Block\s*Index:\s*(?P<block>\d+))?"
+    r"Section\s*[:：]\s*(?P<section>[^\]\n。；;，]+?)\s*"
+    r"(?:[,，]\s*Block\s*Index\s*[:：]\s*(?P<block>\d+))?"
     # Without this anchor the lazy section group matches a single character,
     # which would silently validate every citation by prefix.
     r"(?=[\]\n。；;，]|$)",
@@ -962,8 +964,10 @@ STORED_PATH_RE = re.compile(
 # matched on its own, because the model also writes a bare "Section: 5.4" --
 # that is a real citation in single mode, and in multi mode it is checked
 # against every paper rather than thrown away.
-CITATION_SPAN_RE = re.compile(r"\[来源\s*:([^\]]*)\]")
-PAPER_ID_RE = re.compile(r"paper[_ ]?id\s*[:=]\s*(?P<paper_id>\d+)", re.IGNORECASE)
+CITATION_SPAN_RE = re.compile(r"\[来源\s*[:：]([^\]]*)\]")
+PAPER_ID_RE = re.compile(
+    r"paper[_ ]?id\s*[:=：]\s*(?P<paper_id>\d+)", re.IGNORECASE
+)
 CITED_TITLE_RE = re.compile(r"《(?P<title>[^》]+)》")
 
 
@@ -1018,6 +1022,154 @@ def stored_section(path: str) -> str:
     """The section part of a stored evidence path, normalised."""
     match = STORED_PATH_RE.match(path.strip())
     return normalise_text(match.group("section")) if match else normalise_text(path)
+
+
+# paper_id -> (every stored path, every section, normalised section -> the
+# title exactly as it appears in content_tree.json).
+EvidenceIndex = dict[int, tuple[set[str], set[str], dict[str, str]]]
+
+
+def citation_label(match: "re.Match[str]", span: Citation | None) -> str:
+    """How a failed citation is shown to the reader.
+
+    In multi mode the section alone does not identify the claim: the same
+    "Section: 3.2" exists in every paper, so the paper the citation named is
+    part of what has to be reported back.
+    """
+    text = match.group(0).strip()
+    if span is None or span.paper_id is None:
+        return text
+    paper = f"《{span.title}》" if span.title else ""
+    return f"{paper}paper_id={span.paper_id}, {text}".strip()
+
+
+def paper_id_for_title(title: str, library: dict[int, str]) -> int | None:
+    """Resolve a title the model typed back to the catalogue's exact entry."""
+    key = title.strip()
+    for paper_id, known in library.items():
+        if known.strip() == key:
+            return paper_id
+    return None
+
+
+def canonicalise_citations(
+    answer: str,
+    index: EvidenceIndex,
+    *,
+    session_paper_id: int | None,
+    library: dict[int, str],
+    multi: bool,
+) -> tuple[str, list[str]]:
+    """Rewrite citations to what the database actually stores.
+
+    A citation the verifier accepts is rebuilt from the stored section title
+    (and, when the paper is known, the catalogue title). A badge therefore
+    always shows a title that exists in content_tree.json, even if the model
+    paraphrased, changed the casing, or prefixed the tool name.
+
+    A citation that matches nothing becomes ``[来源校验失败: ...]``: still
+    readable in the answer, but no longer a badge that lends it credibility.
+    The list of failed citations is returned so the caller can append the
+    warning it already shows.
+
+    Only bracketed citations are touched. ``CITATION_RE`` also matches a bare
+    "Section: 3.2" in prose, and rewriting ordinary sentences into citations
+    would be worse than leaving them alone.
+    """
+    if not index:
+        return answer, []
+
+    spans = citation_spans(answer)
+    edits: list[tuple[int, int, str]] = []
+    bad: list[str] = []
+
+    for span in spans:
+        original = answer[span.start : span.end]
+        inner = CITATION_SPAN_RE.match(original)
+        inner_text = inner.group(1).strip() if inner else original
+        match = CITATION_RE.search(original)
+
+        if match is None:
+            # "[来源: 《Title》, paper_id: 4]" with no section at all: it can
+            # only render as "未知章节", so treat it like an unverifiable one.
+            bad.append(original)
+            edits.append(
+                (span.start, span.end, f"[来源校验失败: {inner_text}]")
+            )
+            continue
+
+        section = normalise_text(match.group("section"))
+        if not section:
+            bad.append(citation_label(match, span))
+            edits.append(
+                (span.start, span.end, f"[来源校验失败: {inner_text}]")
+            )
+            continue
+
+        paper_id = span.paper_id
+        if paper_id is None and multi and span.title:
+            paper_id = paper_id_for_title(span.title, library)
+        if paper_id is not None:
+            scopes = [paper_id] if paper_id in index else []
+        elif session_paper_id is not None:
+            scopes = [session_paper_id] if session_paper_id in index else []
+        else:
+            scopes = list(index)
+
+        block = match.group("block")
+        titles: list[str] = []
+        valid = False
+        if block is not None:
+            cited = f"section: {section}, block index: {int(block)}"
+            for candidate in scopes:
+                if cited in index[candidate][0]:
+                    valid = True
+                    title = index[candidate][2].get(section)
+                    if title:
+                        titles.append(title)
+        else:
+            for candidate in scopes:
+                for known, title in index[candidate][2].items():
+                    if (
+                        known == section
+                        or known.startswith(section)
+                        or section.startswith(known)
+                    ):
+                        titles.append(title)
+            valid = bool(titles)
+
+        if not valid:
+            bad.append(citation_label(match, span))
+            edits.append(
+                (span.start, span.end, f"[来源校验失败: {inner_text}]")
+            )
+            continue
+
+        # Only rewrite to a stored title when the match is unambiguous; a
+        # prefix that names several sections is still valid, just not a
+        # candidate for canonicalisation.
+        canonical_section = titles[0] if len(set(titles)) == 1 else None
+        parts: list[str] = []
+        if multi and paper_id is not None and paper_id in library:
+            parts.append(f"《{library[paper_id]}》")
+            parts.append(f"paper_id: {paper_id}")
+        parts.append(
+            f"Section: {canonical_section or match.group('section').strip()}"
+        )
+        if block is not None:
+            parts.append(f"Block Index: {int(block)}")
+        replacement = "[来源: " + ", ".join(parts) + "]"
+        if replacement != original:
+            edits.append((span.start, span.end, replacement))
+
+    if not edits:
+        return answer, bad
+
+    # Apply from the end so earlier offsets stay valid.
+    rewritten = answer
+    for start, end, replacement in sorted(edits, reverse=True):
+        rewritten = rewritten[:start] + replacement + rewritten[end:]
+    return rewritten, bad
 
 
 # --------------------------------------------------------------------------- #
@@ -1133,8 +1285,123 @@ class ToolBox:
         self.max_cell_chars = max_cell_chars
         # Lazily loaded, read once per session: every evidence path stored for
         # each paper in scope, and the catalogue's id -> title.
-        self._evidence: dict[int, tuple[set[str], set[str]]] | None = None
+        self._evidence: EvidenceIndex | None = None
         self._library: dict[int, str] | None = None
+        # Every evidence path the tools returned during the current question.
+        # Unlike the model's own citations this is captured from the tool
+        # payloads, so presenting it needs no cooperation from the model.
+        self._turn_sources: list[dict[str, Any]] = []
+        self._turn_source_keys: set[tuple[int | None, str]] = set()
+
+    # -- evidence ledger -------------------------------------------------- #
+
+    def begin_turn(self) -> None:
+        """Start a fresh per-question ledger (called by Agent.ask)."""
+        self._turn_sources = []
+        self._turn_source_keys = set()
+
+    def turn_sources(self) -> list[dict[str, Any]]:
+        """The evidence paths this question's tool calls actually returned."""
+        return list(self._turn_sources)
+
+    def note_tool_result(self, tool_name: str, payload: str) -> None:
+        """Record every evidence path in one tool response.
+
+        The two result shapes are the SQL envelope (`rows`) and the vector
+        search envelope (`results`).  Irrelevant vector hits are skipped: the
+        search always returns top-k even when the paper does not discuss the
+        topic, and offering those to the reader would be noise.
+
+        A row without `evidence_path` (the model did not SELECT it) is
+        ignored rather than guessed at; execute_sql adds a hint in that case.
+        """
+        try:
+            data = json.loads(payload)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(data, dict) or "error" in data:
+            return
+
+        rows = data.get("rows")
+        hits = data.get("results")
+        if isinstance(rows, list):
+            entries, kind = rows, "row"
+        elif isinstance(hits, list):
+            entries, kind = hits, "hit"
+        else:
+            return
+
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            if kind == "hit" and entry.get("relevant") is False:
+                continue
+            path = self._source_path(entry.get("evidence_path"))
+            if path is None:
+                continue
+
+            paper_id = entry.get("paper_id")
+            if paper_id is None and not self.multi:
+                paper_id = self.paper_id
+            try:
+                paper_id = int(paper_id) if paper_id is not None else None
+            except (TypeError, ValueError):
+                paper_id = None
+            # In multi mode a source without a paper cannot be opened; it is
+            # also a citation the reader cannot place, so leave it out.
+            if self.multi and paper_id is None:
+                continue
+
+            key = (paper_id, path)
+            if key in self._turn_source_keys:
+                continue
+            self._turn_source_keys.add(key)
+
+            title = entry.get("paper_title")
+            if not isinstance(title, str) or not title:
+                title = self.library().get(paper_id) if paper_id is not None else None
+
+            snippet = entry.get("content")
+            from_content = isinstance(snippet, str) and bool(snippet.strip())
+            if not from_content:
+                snippet = ", ".join(
+                    f"{name}={value}"
+                    for name, value in entry.items()
+                    if name
+                    not in {
+                        "evidence_path",
+                        "exp_group_id",
+                        "id",
+                        "paper_id",
+                        "paper_title",
+                    }
+                )
+            self._turn_sources.append(
+                {
+                    "paper_id": paper_id,
+                    "title": title,
+                    "evidence_path": path,
+                    "snippet": " ".join(snippet.split())[:240],
+                    "tool": tool_name,
+                    # True only when the snippet is verbatim text that can be
+                    # searched in the PDF; SQL row values cannot.
+                    "from_content": from_content,
+                }
+            )
+
+    @staticmethod
+    def _source_path(value: Any) -> str | None:
+        """Normalise the JSONB/TEXT evidence_path shapes into one string."""
+        if isinstance(value, dict):
+            section = value.get("section") or value.get("sec_title")
+            block = value.get("block_index")
+            if section is None or block is None:
+                return None
+            value = f"Section: {section}, Block Index: {block}"
+        if not isinstance(value, str):
+            return None
+        path = " ".join(value.split())
+        return path or None
 
     # -- catalogue -------------------------------------------------------- #
 
@@ -1182,28 +1449,38 @@ class ToolBox:
             {key: clamp_text(value, self.max_cell_chars) for key, value in row.items()}
             for row in rows
         ]
-        return dumps(
-            {
-                "sql": guarded,
-                "row_count": len(shaped),
-                "truncated": truncated,
-                "rows": shaped,
-            }
-        )
+        payload: dict[str, Any] = {
+            "sql": guarded,
+            "row_count": len(shaped),
+            "truncated": truncated,
+            "rows": shaped,
+        }
+        # Without this column the reader has no link to the source. Ask the
+        # model to re-run the query instead of silently losing traceability.
+        if shaped and "evidence_path" not in shaped[0]:
+            payload["hint"] = (
+                "这些返回行没有 evidence_path，读者无法溯源；"
+                "请重新查询并 SELECT evidence_path。"
+            )
+        return dumps(payload)
 
     # -- citation verification -------------------------------------------- #
 
-    def evidence_index(self) -> dict[int, tuple[set[str], set[str]]]:
-        """paper_id -> (every evidence path, every section) that paper stores.
+    def evidence_index(self) -> EvidenceIndex:
+        """paper_id -> (paths, sections, canonical section titles).
 
         Loaded once per session from the three tables, so checking a citation
         costs no query.  This is the only truth about what a paper's rows
         actually cite: a citation outside it was not returned by any tool.  In
         multi mode the index covers the user's library, which is what makes a
         citation naming the wrong paper detectable.
+
+        The third map keeps the original casing of every stored section, so a
+        verified citation can be rewritten to the exact title in
+        content_tree.json instead of echoing whatever the model typed.
         """
         if self._evidence is None:
-            index: dict[int, tuple[set[str], set[str]]] = {}
+            index: EvidenceIndex = {}
             with self.conn.cursor() as cur:
                 for table in TARGET_TABLES:
                     if self.multi:
@@ -1222,9 +1499,17 @@ class ToolBox:
                     for paper_id, value in cur.fetchall():
                         if not isinstance(value, str) or not value.strip():
                             continue
-                        paths, sections = index.setdefault(int(paper_id), (set(), set()))
+                        paths, sections, titles = index.setdefault(
+                            int(paper_id), (set(), set(), {})
+                        )
                         paths.add(normalise_text(value))
-                        sections.add(stored_section(value))
+                        section = stored_section(value)
+                        sections.add(section)
+                        stored = STORED_PATH_RE.match(value.strip())
+                        if stored is not None:
+                            titles.setdefault(
+                                section, stored.group("section").strip()
+                            )
             self._evidence = index
         return self._evidence
 
@@ -1254,17 +1539,24 @@ class ToolBox:
 
     @staticmethod
     def _cite_label(match: "re.Match[str]", span: Citation | None) -> str:
-        """How a failed citation is shown to the reader.
+        """How a failed citation is shown to the reader."""
+        return citation_label(match, span)
 
-        In multi mode the section alone does not identify the claim: the same
-        "Section: 3.2" exists in every paper, so the paper the citation named
-        is part of what has to be reported back.
+    def normalise_citations(self, answer: str) -> tuple[str, list[str]]:
+        """Rewrite verified citations and demote invented ones.
+
+        Returns the answer to show the reader and the list of citations that
+        could not be matched to a stored row.  The caller appends its usual
+        warning for the latter; the difference is that they no longer render
+        as badges, so a fabricated section title cannot pass for traceability.
         """
-        text = match.group(0).strip()
-        if span is None or span.paper_id is None:
-            return text
-        paper = f"《{span.title}》" if span.title else ""
-        return f"{paper}paper_id={span.paper_id}, {text}".strip()
+        return canonicalise_citations(
+            answer,
+            self.evidence_index(),
+            session_paper_id=self.paper_id,
+            library=self.library(),
+            multi=self.multi,
+        )
 
     def verify_citations(self, answer: str) -> list[str]:
         """Citations in `answer` that match no row stored for their paper.
@@ -1635,8 +1927,12 @@ class ChatClient:
         self.before_request = before_request
         self.on_usage = on_usage
 
-    def complete(
-        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+    def _payload(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        *,
+        stream: bool = False,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.model,
@@ -1651,6 +1947,17 @@ class ChatClient:
             # hybrid-reasoning models serve non-streaming tool calls only with
             # thinking off, which is why the agent defaults it to False.
             payload["enable_thinking"] = self.enable_thinking
+        if stream:
+            payload["stream"] = True
+            # Ask for the final usage chunk; without it the ledger would see
+            # nothing for streamed calls.
+            payload["stream_options"] = {"include_usage": True}
+        return payload
+
+    def complete(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        payload = self._payload(messages, tools)
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -1708,6 +2015,137 @@ class ChatClient:
 
         raise ChatError(f"chat call failed after {self.max_retries + 1} attempts: {last_error}")
 
+    def stream_complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        on_delta: Callable[[str], None],
+    ) -> dict[str, Any]:
+        """Streaming variant of `complete`.
+
+        Text deltas are forwarded as they arrive. A stream cannot be replayed
+        once the reader has seen text, so retries only happen while nothing
+        was emitted; a failure after that surfaces as an error instead of
+        producing a duplicated answer.
+        """
+        payload = self._payload(messages, tools, stream=True)
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+        }
+        url = f"{self.base_url}/chat/completions"
+
+        if self.before_request is not None:
+            self.before_request()
+
+        emitted = False
+
+        def forward(text: str) -> None:
+            nonlocal emitted
+            emitted = True
+            on_delta(text)
+
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            retry_after: float | None = None
+            try:
+                response = requests.post(
+                    url,
+                    headers=headers,
+                    json=payload,
+                    timeout=self.timeout,
+                    stream=True,
+                )
+            except requests.RequestException as exc:
+                last_error = exc
+            else:
+                try:
+                    if response.status_code >= 400:
+                        last_error = ChatError(
+                            f"HTTP {response.status_code}: {response.text[:300]}"
+                        )
+                        if response.status_code not in self.RETRY_STATUS:
+                            raise last_error
+                        retry_after = retry_after_seconds(response.headers)
+                    else:
+                        message, usage = self._consume_stream(response, forward)
+                        if self.on_usage is not None:
+                            try:
+                                self.on_usage(usage)
+                            except Exception as exc:
+                                warn(f"could not record usage: {exc}")
+                        return message
+                finally:
+                    response.close()
+
+            if emitted:
+                raise ChatError(
+                    f"chat stream failed mid-answer: {last_error}"
+                )
+            if attempt < self.max_retries:
+                delay = delay_for(attempt, cap=8.0, retry_after=retry_after)
+                warn(
+                    f"chat stream failed ({last_error}); retrying in {delay:.1f}s"
+                )
+                time.sleep(delay)
+
+        raise ChatError(
+            f"chat stream failed after {self.max_retries + 1} attempts: {last_error}"
+        )
+
+    @staticmethod
+    def _consume_stream(
+        response: Any, on_delta: Callable[[str], None]
+    ) -> tuple[dict[str, Any], Any]:
+        """Assemble an OpenAI-compatible SSE stream into a message dict."""
+        content_parts: list[str] = []
+        tool_calls: dict[int, dict[str, Any]] = {}
+        usage: Any = None
+
+        for raw in response.iter_lines(decode_unicode=True):
+            if not raw or not raw.startswith("data: "):
+                continue
+            data = raw[6:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+            except ValueError:
+                continue
+            if chunk.get("usage"):
+                usage = chunk["usage"]
+            for choice in chunk.get("choices") or []:
+                delta = choice.get("delta") or {}
+                text = delta.get("content")
+                if isinstance(text, str) and text:
+                    content_parts.append(text)
+                    on_delta(text)
+                for fragment in delta.get("tool_calls") or []:
+                    index = int(fragment.get("index", 0))
+                    slot = tool_calls.setdefault(
+                        index,
+                        {
+                            "id": None,
+                            "type": "function",
+                            "function": {"name": "", "arguments": ""},
+                        },
+                    )
+                    if fragment.get("id"):
+                        slot["id"] = fragment["id"]
+                    function = fragment.get("function") or {}
+                    if function.get("name"):
+                        slot["function"]["name"] += function["name"]
+                    if function.get("arguments"):
+                        slot["function"]["arguments"] += function["arguments"]
+
+        message: dict[str, Any] = {
+            "role": "assistant",
+            "content": "".join(content_parts) or None,
+        }
+        if tool_calls:
+            message["tool_calls"] = [tool_calls[i] for i in sorted(tool_calls)]
+        return message, usage
+
 
 # --------------------------------------------------------------------------- #
 # Agent
@@ -1744,6 +2182,10 @@ class Agent:
         # the agent because it is resolved from the answer the model produced,
         # before the verification notice is appended to it.
         self.last_citations: list[dict[str, Any]] = []
+        # Every evidence path the tools returned for this question. Populated
+        # from tool payloads, so the reader gets real sources even when the
+        # model writes no inline citations.
+        self.last_sources: list[dict[str, Any]] = []
 
     @property#装饰器，下面的方法变成一个只读属性，调用时不用加括号，obj.multi即可
     def multi(self) -> bool:
@@ -1752,14 +2194,35 @@ class Agent:
     def clear(self) -> None:#obj.clear()，清空对话历史
         self.history.clear()#清空history列表中的所有元素
 
-    def ask(self, question: str) -> str:
+    def ask(
+        self,
+        question: str,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+    ) -> str:
         messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
         messages.extend(self.history)#把history列表中的每个元素依次添加到messages列表的末尾，保持对话上下文
         messages.append({"role": "user", "content": question})
 
+        # One question, one ledger. Sources do not leak across turns.
+        self.toolbox.begin_turn()
+        self.last_sources = []
+        self.last_citations = []
+
+        emit = on_event or (lambda _kind, _payload: None)
+
         answer: str | None = None #类型注解str | None，初始赋值None
         for step in range(self.max_steps):
-            message = self.client.complete(messages, tools=self.tools)
+            emit("step", {"step": step + 1, "max_steps": self.max_steps})
+            if on_event is None:
+                message = self.client.complete(messages, tools=self.tools)
+            else:
+                message = self.client.stream_complete(
+                    messages,
+                    self.tools,
+                    lambda text: emit(
+                        "delta", {"step": step + 1, "text": text}
+                    ),
+                )
             tool_calls = message.get("tool_calls")
 
             if not tool_calls:
@@ -1778,8 +2241,12 @@ class Agent:
             )
             for call in tool_calls:
                 name, arguments = parse_tool_call(call)
-                log(f"  [tool] {name}({preview_arguments(arguments)})")
+                preview = preview_arguments(arguments)
+                emit("tool", {"name": name, "arguments": preview})
+                log(f"  [tool] {name}({preview})")
                 result = self.toolbox.dispatch(name, arguments)
+                self.toolbox.note_tool_result(name, result)
+                emit("tool_result", {"name": name, "preview": result[:240]})
                 messages.append(
                     {
                         "role": "tool",
@@ -1794,7 +2261,17 @@ class Agent:
             # so the request says explicitly that the budget is gone.
             log(f"  [tool] step limit reached ({self.max_steps}); asking for a final answer")
             messages.append({"role": "user", "content": TOOL_BUDGET_NOTICE})
-            message = self.client.complete(messages)
+            if on_event is None:
+                message = self.client.complete(messages)
+            else:
+                message = self.client.stream_complete(
+                    messages,
+                    None,
+                    lambda text: emit(
+                        "delta",
+                        {"step": self.max_steps + 1, "text": text},
+                    ),
+                )
             answer = (message.get("content") or "").strip()
             if not answer:
                 raise ChatError("the model produced no answer after the step limit")
@@ -1803,26 +2280,40 @@ class Agent:
         self.history.append({"role": "assistant", "content": answer})
         del self.history[: max(0, len(self.history) - 2 * self.history_rounds)]
 
-        # Read off the model's own answer, before the verification notice is
+        # The prompt forbids inventing evidence, but a prompt is not an
+        # enforcement mechanism.  Every bracketed citation is checked against
+        # the paths the papers in scope actually store.  Verified citations are
+        # rewritten to the stored section title, so the badge always shows what
+        # content_tree.json holds; invented ones become plain text so they can
+        # no longer render as a credible badge.
+        suspect: list[str] = []
+        if self.verify_evidence:
+            answer, suspect = self.toolbox.normalise_citations(answer)
+
+        # Read off the answer that will be shown, before the warning is
         # appended: the notice quotes the suspect citations back, and a reader
         # that scanned the finished text would offer those as sources.
         self.last_citations = self.toolbox.cited_papers(answer)
+        self.last_sources = self.toolbox.turn_sources()
 
-        # The prompt forbids inventing evidence, but a prompt is not an
-        # enforcement mechanism.  Every "Section: ..., Block Index: n" the
-        # answer cites is checked against the paths the papers in scope
-        # actually store, and a miss is shown to the reader rather than
-        # silently accepted.
-        if self.verify_evidence:
-            suspect = self.toolbox.verify_citations(answer)
-            if suspect:
-                log(f"  [evidence] {len(suspect)} citation(s) match no stored row")
-                answer += (
-                    "\n\n---\n"
-                    "> ⚠️ 证据校验未通过：以下引用在数据库记录中不存在，"
-                    "对应内容可能是编造的，请勿采信。\n"
-                    + "\n".join(f"> - `{item}`" for item in suspect)
-                )
+        # A missing citation is not an error the reader can be warned about
+        # (there is nothing to point at), but it is the failure mode that makes
+        # every badge disappear at once. Log it so prompt drift is visible.
+        if (
+            not suspect
+            and not citation_spans(answer)
+            and "未找到" not in answer
+        ):
+            log("  [evidence] answer contains no [来源] citation")
+
+        if suspect:
+            log(f"  [evidence] {len(suspect)} citation(s) match no stored row")
+            answer += (
+                "\n\n---\n"
+                "> ⚠️ 证据校验未通过：以下引用在数据库记录中不存在，"
+                "对应内容可能是编造的，请勿采信。\n"
+                + "\n".join(f"> - `{item}`" for item in suspect)
+            )
         return answer
 
 
@@ -2045,8 +2536,11 @@ def build_system_prompt(
             "并暴露库中 model_name 的真实写法，避免你在无关的表格里反复试错。"
         ),
         "CROSS_PAPER_RULE": "",
-        "CITATION_FORMAT": "[来源: Section: 5.4 Regularization]。",
-        "CITATION_RULE": "",
+        "CITATION_FORMAT": "[来源: Section: 5.4 Regularization, Block Index: 4]。",
+        "CITATION_RULE": (
+            "5. 多行对比表必须增加一列「来源」，每一行都写该行数值对应的 "
+            "[来源: Section: ..., Block Index: ...]；表格之外的每条事实性结论也要在句末附来源。\n"
+        ),
         "CONTEXT_BLOCK": _context_block(paper_id, paper_title, counts, chunk_types),
         "CONVENTIONS_BLOCK": _conventions_block(paper_id),
     }
@@ -2075,12 +2569,13 @@ def build_multi_system_prompt(library: str, counts: str, chunk_types: str) -> st
         ),
         "CROSS_PAPER_RULE": CROSS_PAPER_RULE + "\n",
         "CITATION_FORMAT": (
-            "[来源: 《Attention Is All You Need》, paper_id: 4, Section: 3.2]。"
+            "[来源: 《Attention Is All You Need》, paper_id: 4, Section: 3.2, Block Index: 0]。"
             "多篇模式下引用不写 paper_id 会被判为无法溯源。"
         ),
         "CITATION_RULE": (
             "5. 多篇模式下每一条事实性结论都必须落在具体某篇论文上：同一句话里不要把两篇论文的"
-            "数值、结论混在一起说；用表格横向对比时，每行要标出它属于哪篇论文。\n"
+            "数值、结论混在一起说；用表格横向对比时增加一列「来源」，每行写 "
+            "[来源: 《标题》, paper_id: <ID>, Section: ...]；表格之外的事实性结论同样要逐条附来源。\n"
         ),
         "CONTEXT_BLOCK": _multi_context_block(library, counts, chunk_types),
         "CONVENTIONS_BLOCK": _multi_conventions_block(),
