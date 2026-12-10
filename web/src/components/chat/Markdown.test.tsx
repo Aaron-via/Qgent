@@ -20,6 +20,18 @@ describe('Markdown', () => {
     );
   });
 
+  it('renders a tool-prefixed citation and ignores the tool name', () => {
+    render(<Markdown text="[来源: execute_sql, Section: 3. Results]" />);
+    expect(screen.getByText('§ 3. Results')).toBeInTheDocument();
+  });
+
+  it('renders a citation written with full-width colons', () => {
+    render(<Markdown text="[来源：Section：5.4 Regularization，Block Index：4]" />);
+    expect(
+      screen.getByText('§ 5.4 Regularization · B4'),
+    ).toBeInTheDocument();
+  });
+
   it('renders a table inside the scroll wrapper', () => {
     const { container } = render(
       <Markdown text={'| a | b |\n|---|---|\n| 1 | 2 |'} />,

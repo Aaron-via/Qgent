@@ -15,18 +15,27 @@ export interface ParsedCitation {
  */
 export function parseCitation(inner: string): ParsedCitation {
   const raw = inner.trim().replace(/\s+/g, ' ');
-  const idMatch = raw.match(/paper[_\s-]?id\s*[:=]\s*(\d+)/i);
+  const idMatch = raw.match(/paper[_\s-]?id\s*[:=：]\s*(\d+)/i);
   const titleMatch = raw.match(/《([^》]+)》/);
 
-  const rest = raw
+  const stripped = raw
     .replace(/《[^》]*》/g, ' ')
-    .replace(/paper[_\s-]?id\s*[:=]\s*\d+/gi, ' ')
-    .replace(/^[\s,，]+/, '')
-    .replace(/\s*,\s*$/, '')
-    .replace(/^Section\s*:?\s*/i, '')
+    .replace(/paper[_\s-]?id\s*[:=：]\s*\d+/gi, ' ')
     .trim();
 
-  const match = rest.match(/^(.*?)(?:\s*,\s*Block\s*Index\s*:?\s*(.+))?$/i);
+  // Models sometimes prefix the tool name: "execute_sql, Section: 3. Results".
+  // Everything before the first Section marker is noise, so the citation
+  // starts there instead of becoming a badge that reads like a query.
+  const sectionAt = stripped.search(/Section\s*[:：]/i);
+  const rest = (sectionAt >= 0 ? stripped.slice(sectionAt) : stripped)
+    .replace(/^[\s,，]+/, '')
+    .replace(/\s*[,，]\s*$/, '')
+    .replace(/^Section\s*[:：]?\s*/i, '')
+    .trim();
+
+  const match = rest.match(
+    /^(.*?)(?:\s*[,，]\s*Block\s*Index\s*[:：]?\s*(.+))?$/i,
+  );
 
   return {
     section: match ? match[1].trim() || rest : rest,

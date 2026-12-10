@@ -43,6 +43,32 @@ export interface Citation {
 export interface ChatReply {
   reply: string;
   citations: Citation[];
+  /** Evidence paths the tools actually returned for this question. */
+  sources?: SourceRef[];
+}
+
+export interface SourceRef {
+  paper_id: number | null;
+  title: string | null;
+  /** "Section: 4.1 Classification Accuracy, Block Index: 1" as stored. */
+  evidence_path: string;
+  snippet: string;
+  tool: string;
+  /** True when `snippet` is verbatim text that can be searched in the PDF. */
+  from_content?: boolean;
+}
+
+export interface StreamTool {
+  name: string;
+  arguments: string;
+}
+
+export interface ChatStreamHandlers {
+  onStart?: () => void;
+  onStep?: (step: number, maxSteps: number) => void;
+  onDelta?: (text: string) => void;
+  onTool?: (tool: StreamTool) => void;
+  onToolResult?: (result: { name: string; preview: string }) => void;
 }
 
 export interface UploadStart {

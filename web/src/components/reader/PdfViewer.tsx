@@ -9,6 +9,8 @@ import {
 import * as pdfjsLib from 'pdfjs-dist';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import type { CitationTarget } from '../../store/useAppStore';
+import { findPageInDoc, normalisePage } from './pdfSearch';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = workerUrl;
 
@@ -43,6 +45,9 @@ export interface PdfViewerHandle {
 interface Props {
   paperId: number;
   onPageChange: (current: number, total: number) => void;
+  /** A citation click waiting to be turned into a page number. */
+  target?: CitationTarget | null;
+  onTargetHandled?: () => void;
 }
 
 /**
@@ -54,7 +59,7 @@ interface Props {
  * are released again. That keeps a 100-page paper's memory flat.
  */
 export const PdfViewer = forwardRef<PdfViewerHandle, Props>(function PdfViewer(
-  { paperId, onPageChange },
+  { paperId, onPageChange, target = null, onTargetHandled },
   ref,
 ) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -67,6 +72,17 @@ export const PdfViewer = forwardRef<PdfViewerHandle, Props>(function PdfViewer(
   const renderChainRef = useRef<Promise<void>>(Promise.resolve());
   const pendingRestoreRef = useRef<number | null>(null);
   const onPageChangeRef = useRef(onPageChange);
+  const onTargetHandledRef = useRef(onTargetHandled);
+  // Which paper the currently loaded document belongs to. A citation can
+  // arrive in the same click that switches papers, so the jump must wait for
+  // the new document instead of searching the old one.
+  const docPaperRef = useRef<number | null>(null);
+  // The target object currently being searched. Comparing identity (not the
+  // nonce) still lets a second badge clicked while the first search runs win.
+  const processedTargetRef = useRef<CitationTarget | null>(null);
+  // Extracted page text, keyed by page number. Filled by citation lookups so
+  // clicking a second badge does not re-extract every page again.
+  const pageTextRef = useRef<Map<number, string>>(new Map());
 
   const [entries, setEntries] = useState<Placeholder[]>([]);
   const [totalPages, setTotalPages] = useState(0);
@@ -78,6 +94,10 @@ export const PdfViewer = forwardRef<PdfViewerHandle, Props>(function PdfViewer(
   useEffect(() => {
     onPageChangeRef.current = onPageChange;
   }, [onPageChange]);
+
+  useEffect(() => {
+    onTargetHandledRef.current = onTargetHandled;
+  }, [onTargetHandled]);
 
   const layoutPages = useCallback(() => {
     let top = 0;
@@ -125,6 +145,8 @@ export const PdfViewer = forwardRef<PdfViewerHandle, Props>(function PdfViewer(
     }
     entriesRef.current = [];
     renderChainRef.current = Promise.resolve();
+    pageTextRef.current = new Map();
+    docPaperRef.current = null;
     if (docRef.current) {
       void docRef.current.destroy();
       docRef.current = null;
@@ -232,6 +254,79 @@ export const PdfViewer = forwardRef<PdfViewerHandle, Props>(function PdfViewer(
     });
   }, [pageAtScroll, queueRender, releaseCanvas]);
 
+  const goToPage = useCallback(
+    (page: number) => {
+      const entry = entriesRef.current[page - 1];
+      const container = containerRef.current;
+      if (!entry || !container) return;
+      container.scrollTop = entry.top;
+      updateWindow();
+    },
+    [updateWindow],
+  );
+
+  // -- citation → page --------------------------------------------------- //
+
+  const pageText = useCallback(async (doc: PDFDocumentProxy, number: number) => {
+    const cached = pageTextRef.current.get(number);
+    if (cached != null) return cached;
+    const page = await doc.getPage(number);
+    const content = await page.getTextContent();
+    const text = normalisePage(
+      content.items
+        .map((item) => ('str' in item ? item.str : ''))
+        .join(' '),
+    );
+    pageTextRef.current.set(number, text);
+    return text;
+  }, []);
+
+  const findPage = useCallback(
+    async (wanted: CitationTarget): Promise<number | null> => {
+      const doc = docRef.current;
+      if (!doc || docPaperRef.current !== wanted.paperId) return null;
+      return findPageInDoc(
+        {
+          numPages: doc.numPages,
+          text: (number) => pageText(doc, number),
+        },
+        wanted.section,
+        wanted.query ?? '',
+        () => docRef.current === doc,
+      );
+    },
+    [pageText],
+  );
+
+  useEffect(() => {
+    if (!target) {
+      // A target is consumed once; forgetting it lets the same citation be
+      // clicked again later.
+      processedTargetRef.current = null;
+      return;
+    }
+    if (target.paperId !== paperId) return;
+    // Switching papers and setting the target happen in one click, so wait
+    // until the document actually belongs to the cited paper.
+    if (!docRef.current || docPaperRef.current !== paperId) return;
+    if (!entriesRef.current.length) return;
+    if (processedTargetRef.current === target) return;
+    processedTargetRef.current = target;
+    let cancelled = false;
+    void findPage(target)
+      .then((page) => {
+        if (cancelled) return;
+        if (page != null) goToPage(page);
+        onTargetHandledRef.current?.();
+      })
+      .catch(() => {
+        if (!cancelled) onTargetHandledRef.current?.();
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [target, paperId, entries, findPage, goToPage]);
+
   const load = useCallback(
     async (targetPaperId: number, restorePage = 1) => {
       const token = ++tokenRef.current;
@@ -265,6 +360,7 @@ export const PdfViewer = forwardRef<PdfViewerHandle, Props>(function PdfViewer(
           return;
         }
         docRef.current = doc;
+        docPaperRef.current = targetPaperId;
 
         // Page 1 sets the scale; every placeholder is sized from it, corrected
         // per page when a page's real viewport differs.
@@ -372,18 +468,12 @@ export const PdfViewer = forwardRef<PdfViewerHandle, Props>(function PdfViewer(
   useImperativeHandle(
     ref,
     () => ({
-      goToPage(page: number) {
-        const entry = entriesRef.current[page - 1];
-        const container = containerRef.current;
-        if (!entry || !container) return;
-        container.scrollTop = entry.top;
-        updateWindow();
-      },
+      goToPage,
       reload() {
         void load(paperId, currentRef.current);
       },
     }),
-    [load, paperId, updateWindow],
+    [goToPage, load, paperId],
   );
 
   const progressText = progress?.total

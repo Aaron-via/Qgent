@@ -34,21 +34,41 @@ test('selecting a paper renders the PDF and page navigation', async ({ page }) =
 test('renders an answer with a table, a citation badge and LaTeX', async ({
   page,
 }) => {
-  // The chat endpoint is stubbed so this exercises the real rendering path --
+  // The chat stream is stubbed so this exercises the real rendering path --
   // lazy Markdown chunk, remark plugins, KaTeX and the citation badge -- with
   // no model call and no cost.
-  await page.route('**/api/chat', async (route) => {
+  const reply =
+    'BLEU 为 **28.4**。\n\n' +
+    '| 模型 | BLEU |\n|---|---|\n| Transformer (big) | 28.4 |\n\n' +
+    '> [来源: Section: 5.4 Regularization, Block Index: 4]\n\n' +
+    '公式 $E = mc^2$';
+  const events = [
+    { type: 'step', step: 1, max_steps: 8 },
+    { type: 'delta', step: 1, text: 'BLEU 为 ' },
+    { type: 'tool', name: 'execute_sql', arguments: 'SELECT 1' },
+    { type: 'delta', step: 2, text: '**28.4**。' },
+    {
+      type: 'final',
+      reply,
+      citations: [],
+      sources: [
+        {
+          paper_id: 4,
+          title: 'Attention Is All You Need',
+          evidence_path: 'Section: 5.4 Regularization, Block Index: 4',
+          snippet: 'BLEU 28.4',
+          tool: 'execute_sql',
+        },
+      ],
+    },
+  ];
+  await page.route('**/api/chat/stream', async (route) => {
     await route.fulfill({
       status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        reply:
-          'BLEU 为 **28.4**。\n\n' +
-          '| 模型 | BLEU |\n|---|---|\n| Transformer (big) | 28.4 |\n\n' +
-          '> [来源: Section: 5.4 Regularization, Block Index: 4]\n\n' +
-          '公式 $E = mc^2$',
-        citations: [],
-      }),
+      contentType: 'text/event-stream',
+      body: events
+        .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+        .join(''),
     });
   });
 
@@ -59,10 +79,59 @@ test('renders an answer with a table, a citation badge and LaTeX', async ({
   await page.locator('#input').press('Enter');
 
   await expect(page.locator('.md table')).toBeVisible();
-  await expect(page.locator('.cite')).toContainText(
+  await expect(page.locator('.md .cite')).toContainText(
     '§ 5.4 Regularization · B4',
   );
   await expect(page.locator('.md .katex')).toBeVisible();
+
+  // The narration before the tool call is kept as a folded trace card.
+  const thinking = page.locator('.thinking-card');
+  await expect(thinking).toBeVisible();
+  await expect(thinking).not.toHaveAttribute('open', '');
+  await thinking.locator('summary').click();
+  await expect(thinking).toContainText('BLEU 为');
+  await expect(thinking).toContainText('execute_sql');
+
+  // The tool evidence paths are presented independently of the model's text.
+  const sources = page.locator('.sources-card');
+  await expect(sources).toBeVisible();
+  await expect(sources).not.toHaveAttribute('open', '');
+  await sources.locator('summary').click();
+  await expect(sources).toContainText('本次检索来源');
+  await expect(sources).toContainText('§ 5.4 Regularization · B4');
+});
+
+test('dragging the splitter gives the upload area more room', async ({ page }) => {
+  await page.goto('/');
+  const splitter = page.locator('.side-split');
+  await expect(splitter).toBeVisible();
+
+  const upload = page.locator('.side-upload');
+  const before = (await upload.boundingBox())?.height ?? 0;
+
+  const box = (await splitter.boundingBox())!;
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x, y + 120, { steps: 5 });
+  await page.mouse.up();
+
+  await expect
+    .poll(async () => (await upload.boundingBox())?.height ?? 0)
+    .toBeGreaterThan(before + 80);
+  await expect(upload).toHaveClass(/resized/);
+
+  // The split survives a reload instead of snapping back.
+  await page.reload();
+  await expect(page.locator('.side-upload')).toHaveClass(/resized/);
+
+  // Double-click restores the content-sized default and forgets the split.
+  await page.locator('.side-split').dblclick();
+  await expect(page.locator('.side-upload')).not.toHaveClass(/resized/);
+  await expect
+    .poll(() => page.evaluate(() => localStorage.getItem('qgent.upload-split')))
+    .toBeNull();
 });
 
 test('restores a queued task card after a page reload', async ({ page }) => {

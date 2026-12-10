@@ -42,6 +42,19 @@ describe('parseCitation', () => {
       parseCitation('Section: Training Data, Details, Block Index: 7'),
     ).toMatchObject({ section: 'Training Data, Details', block: '7' });
   });
+
+  it('drops a tool name prefixed to the section', () => {
+    expect(parseCitation('execute_sql, Section: 3. Results')).toMatchObject({
+      section: '3. Results',
+      block: null,
+    });
+  });
+
+  it('accepts full-width colons', () => {
+    expect(
+      parseCitation('Section：5.4 Regularization, Block Index：4'),
+    ).toMatchObject({ section: '5.4 Regularization', block: '4' });
+  });
 });
 
 describe('citationBadgeText', () => {

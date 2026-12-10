@@ -1,4 +1,11 @@
-import { useState, type ReactNode } from 'react';
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
 import { usePapers, useRepair } from '../../api/queries';
 import { useAppStore } from '../../store/useAppStore';
 import { useAuth } from '../auth/authContext';
@@ -7,6 +14,20 @@ import { TaskList } from './TaskList';
 import { UploadDropzone } from './UploadDropzone';
 import { UsageDialog } from './UsageDialog';
 
+// The upload block and the library share the sidebar height. The split is a
+// fraction (not pixels) so it survives window resizes; null means "auto", the
+// content's natural height capped by CSS.
+const SPLIT_KEY = 'qgent.upload-split';
+const MIN_SPLIT = 0.12;
+const MAX_SPLIT = 0.7;
+const MIN_UPLOAD_PX = 120;
+// Room kept for the library label, the list and the footer.
+const LIBRARY_RESERVE_PX = 200;
+
+function clampSplit(value: number): number {
+  return Math.min(MAX_SPLIT, Math.max(MIN_SPLIT, value));
+}
+
 export function Sidebar() {
   const papersQuery = usePapers();
   const { required: authRequired, user: authUser, logout } = useAuth();
@@ -14,6 +35,90 @@ export function Sidebar() {
   const activeId = useAppStore((state) => state.activeId);
   const openPaper = useAppStore((state) => state.openPaper);
   const repair = useRepair();
+  const asideRef = useRef<HTMLElement>(null);
+  const uploadRef = useRef<HTMLDivElement>(null);
+  const dragRef = useRef<{
+    pointerId: number;
+    startY: number;
+    startHeight: number;
+    total: number;
+  } | null>(null);
+  const [split, setSplit] = useState<number | null>(() => {
+    try {
+      const raw = window.localStorage.getItem(SPLIT_KEY);
+      const value = raw == null ? Number.NaN : Number(raw);
+      return Number.isFinite(value) ? clampSplit(value) : null;
+    } catch {
+      return null; // storage disabled: resizing still works for this session
+    }
+  });
+
+  useEffect(() => {
+    try {
+      if (split == null) window.localStorage.removeItem(SPLIT_KEY);
+      else window.localStorage.setItem(SPLIT_KEY, String(split));
+    } catch {
+      // A full or disabled localStorage must not break the sidebar.
+    }
+  }, [split]);
+
+  const splitForHeight = (height: number, total: number): number => {
+    if (total <= 0) return MIN_SPLIT;
+    const maxPx = Math.max(MIN_UPLOAD_PX, total - LIBRARY_RESERVE_PX);
+    return clampSplit(Math.min(Math.max(height, MIN_UPLOAD_PX), maxPx) / total);
+  };
+
+  const onSplitDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const aside = asideRef.current;
+    const upload = uploadRef.current;
+    if (!aside || !upload) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragRef.current = {
+      pointerId: event.pointerId,
+      startY: event.clientY,
+      startHeight: upload.getBoundingClientRect().height,
+      total: aside.clientHeight,
+    };
+  };
+
+  const onSplitMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    setSplit(
+      splitForHeight(
+        drag.startHeight + event.clientY - drag.startY,
+        drag.total,
+      ),
+    );
+  };
+
+  const endSplitDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current;
+    if (!drag) return;
+    dragRef.current = null;
+    if (event.currentTarget.hasPointerCapture(drag.pointerId)) {
+      event.currentTarget.releasePointerCapture(drag.pointerId);
+    }
+  };
+
+  const onSplitKey = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const aside = asideRef.current;
+    const upload = uploadRef.current;
+    if (!aside || !upload) return;
+    if (event.key === 'Home') {
+      event.preventDefault();
+      setSplit(null);
+      return;
+    }
+    const step = event.key === 'ArrowUp' ? -24 : event.key === 'ArrowDown' ? 24 : 0;
+    if (!step) return;
+    event.preventDefault();
+    const total = aside.clientHeight;
+    const height =
+      split == null ? upload.getBoundingClientRect().height : split * total;
+    setSplit(splitForHeight(height + step, total));
+  };
 
   const papers = papersQuery.data ?? [];
 
@@ -40,7 +145,7 @@ export function Sidebar() {
       : '连接中…';
 
   return (
-    <aside className="sidebar">
+    <aside className="sidebar" ref={asideRef}>
       <div className="side-head">
         <div className="logo">
           <svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">
@@ -56,13 +161,43 @@ export function Sidebar() {
             <rect x="4.6" y="23.4" width="9.6" height="2.9" rx="1.45" fill="var(--brand)" />
             <rect x="4.6" y="15" width="9.6" height="2.9" rx="1.45" fill="var(--brand)" />
           </svg>
-          <span className="logo-name">Qgent 嘻嘻</span>
+          <span className="logo-name">Qgent</span>
         </div>
       </div>
 
-      <div className="side-upload">
+      <div
+        className={split == null ? 'side-upload' : 'side-upload resized'}
+        ref={uploadRef}
+        style={split == null ? undefined : { height: `${split * 100}%` }}
+      >
         <UploadDropzone />
         <TaskList />
+      </div>
+
+      <div
+        className="side-split"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="调整上传区高度"
+        aria-valuemin={Math.round(MIN_SPLIT * 100)}
+        aria-valuemax={Math.round(MAX_SPLIT * 100)}
+        aria-valuenow={split == null ? undefined : Math.round(split * 100)}
+        aria-valuetext={
+          split == null ? '自动高度，双击恢复' : `占侧栏 ${Math.round(split * 100)}%`
+        }
+        tabIndex={0}
+        title="拖动调整上传区高度，双击恢复自动"
+        onPointerDown={onSplitDown}
+        onPointerMove={onSplitMove}
+        onPointerUp={endSplitDrag}
+        onPointerCancel={endSplitDrag}
+        onLostPointerCapture={() => {
+          dragRef.current = null;
+        }}
+        onDoubleClick={() => setSplit(null)}
+        onKeyDown={onSplitKey}
+      >
+        <span className="side-split-grip" aria-hidden="true" />
       </div>
 
       <div className="lib-label">

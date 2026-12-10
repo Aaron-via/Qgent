@@ -1,6 +1,8 @@
 import { parseCitation } from './citations';
 
-const CITE_RE = /\[来源\s*:\s*([^\]]+)\]/g;
+// The model writes ASCII or full-width colons depending on the language it
+// continues in; both are the same citation to a reader.
+const CITE_RE = /\[来源\s*[:：]\s*([^\]]+)\]/g;
 
 /**
  * The model writes display math as \[...\] and inline math as \(...\), while

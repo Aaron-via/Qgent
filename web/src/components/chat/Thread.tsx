@@ -1,10 +1,18 @@
-import { useEffect, type RefObject } from 'react';
+import { lazy, Suspense, useEffect, type RefObject } from 'react';
+import type { StreamTool } from '../../api/types';
 import {
   EMPTY_MESSAGES,
   useAppStore,
   type Mode,
 } from '../../store/useAppStore';
 import { MessageBubble } from './MessageBubble';
+
+// The streamed answer uses the same renderer as the final one, so Markdown,
+// tables, KaTeX and citation badges appear while the text is still arriving
+// instead of flipping from plain text once `final` lands.
+const LazyMarkdown = lazy(() =>
+  import('./Markdown').then((module) => ({ default: module.Markdown })),
+);
 
 const SUGGESTIONS: Record<Mode, string[]> = {
   single: [
@@ -26,9 +34,21 @@ interface Props {
   mode: Mode;
   scrollRef: RefObject<HTMLDivElement>;
   onAsk: (text: string) => void;
+  draft?: string;
+  tools?: StreamTool[];
+  /** Tools that arrived before the current draft; the rest came after it. */
+  toolsBefore?: number;
 }
 
-export function Thread({ threadKey, mode, scrollRef, onAsk }: Props) {
+export function Thread({
+  threadKey,
+  mode,
+  scrollRef,
+  onAsk,
+  draft = '',
+  tools = [],
+  toolsBefore = 0,
+}: Props) {
   const messages = useAppStore((state) =>
     threadKey ? (state.threads[threadKey] ?? EMPTY_MESSAGES) : EMPTY_MESSAGES,
   );
@@ -37,10 +57,25 @@ export function Thread({ threadKey, mode, scrollRef, onAsk }: Props) {
   );
   const multi = mode === 'multi';
 
+  const renderTool = (tool: StreamTool, index: number) => (
+    <div className="tool-trace" key={`${tool.name}-${index}`}>
+      <span className="tool-name">🛠 {tool.name}</span>
+      <code>{tool.arguments}</code>
+    </div>
+  );
+
   useEffect(() => {
     const element = scrollRef.current;
     if (element) element.scrollTop = element.scrollHeight;
-  }, [messages.length, pending, threadKey, scrollRef]);
+  }, [
+    messages.length,
+    pending,
+    threadKey,
+    scrollRef,
+    draft.length,
+    tools.length,
+    toolsBefore,
+  ]);
 
   if (threadKey == null) {
     return (
@@ -82,7 +117,21 @@ export function Thread({ threadKey, mode, scrollRef, onAsk }: Props) {
         <MessageBubble key={index} message={message} />
       ))}
 
-      {pending ? (
+      {tools.slice(0, toolsBefore).map((tool, index) => renderTool(tool, index))}
+
+      {draft ? (
+        <div className="md stream-answer">
+          <Suspense fallback={<div className="bubble-stream">{draft}</div>}>
+            <LazyMarkdown text={draft} />
+          </Suspense>
+        </div>
+      ) : null}
+
+      {tools.slice(toolsBefore).map((tool, index) =>
+        renderTool(tool, toolsBefore + index),
+      )}
+
+      {pending && !draft ? (
         <div className="activity">
           <span className="hourglass">⏳</span>
           <span className="text-shimmer">正在检索实验表、声明与正文…</span>

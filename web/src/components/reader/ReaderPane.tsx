@@ -27,6 +27,10 @@ interface Props {
 export function ReaderPane({ style, viewerRef }: Props) {
   const activeId = useAppStore((state) => state.activeId);
   const mode = useAppStore((state) => state.mode);
+  const citationTarget = useAppStore((state) => state.citationTarget);
+  const clearCitationTarget = useAppStore(
+    (state) => state.clearCitationTarget,
+  );
   const papersQuery = usePapers();
   const papers = papersQuery.data ?? [];
   const [page, setPage] = useState({ current: 1, total: 0 });
@@ -76,6 +80,12 @@ export function ReaderPane({ style, viewerRef }: Props) {
           <LazyPdfViewer
             ref={viewerRef}
             paperId={activeId}
+            target={
+              citationTarget && citationTarget.paperId === activeId
+                ? citationTarget
+                : null
+            }
+            onTargetHandled={clearCitationTarget}
             onPageChange={(current, total) =>
               setPage((previous) =>
                 previous.current === current && previous.total === total

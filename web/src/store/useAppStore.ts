@@ -1,12 +1,24 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
-import type { Citation } from '../api/types';
+import type { Citation, SourceRef } from '../api/types';
 
 export interface ChatMessage {
   role: 'user' | 'assistant' | 'error';
   text: string;
   citations?: Citation[];
+  /** Evidence paths the tools returned, shown as a collapsible source list. */
+  sources?: SourceRef[];
+  /**
+   * Pre-answer narration and the tool calls it accompanied, in order. The
+   * model's streamed text before each tool call is reasoning, not the answer;
+   * keeping it here lets the bubble show one collapsed card afterwards.
+   */
+  trace?: TraceEntry[];
 }
+
+export type TraceEntry =
+  | { kind: 'thinking'; text: string }
+  | { kind: 'tool'; name: string; arguments: string };
 
 export interface TrackedTask {
   id: string;
@@ -20,9 +32,22 @@ export const EMPTY_MESSAGES: ChatMessage[] = [];
 
 export type Mode = 'single' | 'multi';
 
+export interface CitationTarget {
+  paperId: number;
+  section: string;
+  /** One block ("4") or several ("0, 2"); null when only a section is cited. */
+  block: string | null;
+  /** Tool snippet, used to find the exact page before falling back to the section. */
+  query?: string;
+  /** Changes on every click, so re-clicking the same badge still jumps. */
+  nonce: number;
+}
+
 interface AppState {
   mode: Mode;
   activeId: number | null;
+  /** Set by a citation click; the PDF viewer consumes it and clears it. */
+  citationTarget: CitationTarget | null;
   /** thread key -> messages. Key is MULTI_KEY or the paper id as a string. */
   threads: Record<string, ChatMessage[]>;
   pending: Record<string, boolean>;
@@ -30,6 +55,8 @@ interface AppState {
 
   setMode(mode: Mode): void;
   openPaper(id: number | null): void;
+  setCitationTarget(target: CitationTarget): void;
+  clearCitationTarget(): void;
   appendMessage(key: string, message: ChatMessage): void;
   setPending(key: string, pending: boolean): void;
   addTask(id: string, filename: string): void;
@@ -49,12 +76,15 @@ export const useAppStore = create<AppState>()(
     (set) => ({
       mode: 'single',
       activeId: null,
+      citationTarget: null,
       threads: {},
       pending: {},
       tasks: [],
 
       setMode: (mode) => set({ mode }),
       openPaper: (activeId) => set({ activeId }),
+      setCitationTarget: (citationTarget) => set({ citationTarget }),
+      clearCitationTarget: () => set({ citationTarget: null }),
 
       appendMessage: (key, message) =>
         set((state) => ({
