@@ -12,10 +12,10 @@ Output: the rows are assembled in memory and printed as a reviewable JSON
 
 One traversal, several extractions:
 
-1. paper + experiments -- the table logic of extract_to_db.py, unchanged: one
-   isolated LLM call per table (caption plus at most one adjacent paragraph),
-   the special-rules report, and the two Python-side blank-cell repairs
-   (fill_missing_values, fill_inherited_metrics).
+1. paper + experiments -- one isolated LLM call per table (one or two caption
+   candidates: the nearest text above and below the table), the special-rules
+   report, and the two Python-side blank-cell repairs (fill_missing_values,
+   fill_inherited_metrics).
 
 2. text blocks -- every `type == "text"` block outside References-like
    sections is collected, batched 5-10 blocks per call, and sent to the model
@@ -156,9 +156,14 @@ import re
 import sys
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Sequence
+
+from table_rows import Ledger, classify_table, normalise as normalise_row
+
+from qgent.retry import delay_for, retry_after_seconds
 
 # Imported separately so that a missing optional package cannot mask the
 # others: a print-only run needs neither psycopg2 nor numpy, and --no-embed
@@ -242,6 +247,34 @@ RETRY_BACKOFF_SECONDS = 1.5
 DEFAULT_EMBED_MAX_CHARS = 8_000
 DEFAULT_PRINT_ROWS = 5
 CONTEXT_MAX_CHARS = 1_200
+
+# A caption label is a label followed by punctuation, the end of the line, or
+# nothing that reads as a word: "Table 2 shows ..." is prose about a table,
+# while "Table 2.", "Table 2:", "Table 2," and a bare "Table 2" are labels.
+# The check runs after the match because an optional sub-label ("Table 2(a)")
+# would otherwise let a backtracking regex accept the following word.
+CAPTION_LABEL_RE = re.compile(
+    r"^(?P<kind>Table|表|Fig(?:ure)?s?\.?|图)\s*\d+(?:[.\-]\d+)*[A-Za-z]?"
+    r"\s*(?:\([A-Za-z0-9]+\))?",
+    re.IGNORECASE,
+)
+# The label's number must be followed by a separator or the end of the text:
+# "Fig. 11" (the dot belongs to "Fig."), not the character after "Fig".
+# A following parenthesis is prose -- "Fig. 11 (in Appendix C) shows ...".
+CAPTION_SEPARATORS = frozenset(".:：")
+
+
+def caption_label_kind(text: str) -> str | None:
+    """Return "table" or "figure" when text starts with a caption label."""
+    stripped = text.strip()
+    match = CAPTION_LABEL_RE.match(stripped)
+    if not match:
+        return None
+    rest = stripped[match.end() :].lstrip()
+    if rest and rest[0] not in CAPTION_SEPARATORS:
+        return None
+    label = match.group("kind").lower()
+    return "figure" if label.startswith("fig") or label == "图" else "table"
 
 # No password here: DATABASE_URL (from the environment or .env) is used when
 # set, and libpq's PG* variables cover everything else.
@@ -479,8 +512,8 @@ PREAMBLE_TITLE = "Preamble"
 FENCE_OPEN_RE = re.compile(r"^\s*```[A-Za-z0-9_-]*\s*")
 FENCE_CLOSE_RE = re.compile(r"\s*```\s*$")
 # A second line of defence in case a data URI ends up inside a text block.
-DATA_URI_RE = re.compile(r"data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+")
-
+DATA_URI_RE = re.compile(r"data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+")#匹配base64编码的图片数据URI
+#形式eg：data:image/jpeg;base64,/9j/4AAQSkZJRg...
 # Table row self-check.  A model that silently merges same-named rows produces a
 # plausible-looking but incomplete result, so the record count is compared with
 # the number of rows the table itself prints.  This only ever warns.
@@ -490,6 +523,33 @@ MD_SEPARATOR_CELL_RE = re.compile(r"^:?-{2,}:?$")
 # Tables of pure theory ("Complexity per Layer", "O(n^2)") legitimately yield no
 # records, so an empty answer there is not evidence of lost rows.
 THEORETICAL_TABLE_RE = re.compile(r"\bcomplexity\b|O\s*\(\s*[nN1][\s\)\^]", re.IGNORECASE)
+
+# The loss reasons that describe a table which *did* reach the database but not
+# in full.  They are the ones a later run has to read again, because no query
+# over the stored rows can tell that a table is missing half of itself: see
+# `ResumeState.partial_paths`.
+PARTIAL_TABLE_REASONS = frozenset(
+    {
+        "rows_unusable",
+        "rows_lost",
+        "values_lost",
+        "identity_missing",
+        "row_conflict",
+        "unverified_partial",
+    }
+)
+
+# How many times one unit may be read before the pipeline stops trying.  A unit
+# the model cannot answer for (a table it keeps under-reporting, a block it
+# refuses to label) fails identically on every retry, and each retry costs a
+# call: without a ceiling, `--resume` would pay for the same failure forever and
+# nothing would say so.  Two reads are the import and one repair.
+MAX_UNIT_ATTEMPTS = 2
+
+# A table the model calls empty while it prints at least this many rows is worth
+# a second look.  Sample dumps and checklists are legitimately empty, so this
+# only ever logs -- it never changes a verdict.
+SUSPICIOUS_EMPTY_ROWS = 10
 
 INHERIT_BLANK_RE = re.compile(
     r"inherit|identical to (?:those of )?(?:the )?base|same as (?:the )?base|"
@@ -519,18 +579,16 @@ def configure_stdio() -> None:
 # --------------------------------------------------------------------------- #
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True)#不可变数据类（frozen dataclass），用于结构化地存储文档中的表格和文本块，同时附带定位信息
 class TableUnit:
-    """One table and the minimal context allowed to travel with it."""
+    """One table and the caption candidates allowed to travel with it."""
 
     sec_title: str
     block_index: int
-    caption: str
+    captions: tuple[str, ...]
     table: str
-    preceding: str | None
-    following: str | None
 
-    @property
+    @property#只读属性 直接访问
     def evidence_path(self) -> str:
         return f"Section: {self.sec_title}, Block Index: {self.block_index}"
 
@@ -552,12 +610,30 @@ class TextBlock:
 class Stats:
     dropped: int = 0
     deduped: int = 0
+    invalid_rows: int = 0
+    identity_missing: int = 0
+    row_conflicts: int = 0
     failed_tables: int = 0
     empty_tables: int = 0
     filled_rows: int = 0
     inherited_metric_rows: int = 0
     skipped_resume: int = 0
     row_warnings: int = 0
+    # Tables the last report called incomplete, read again on this run.
+    reread: int = 0
+    # Units left alone because they have been read as often as they may be.
+    exhausted: int = 0
+    # Empty answers worth a second look, for the log only.
+    suspicious_empty: int = 0
+    # Tables the model read and answered with no records at all.  Recorded
+    # because the count heuristic cannot reproduce that verdict, and without it
+    # a later audit would report each of them as a gap the run had already
+    # looked at and dismissed.
+    empty_paths: list[str] = field(default_factory=list)
+    # Table units that produced no usable rows for a reason the stage can name.
+    # Separate from `empty_tables`, which counts tables the model read and found
+    # nothing in -- see `unit_loss`.
+    lost: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -565,6 +641,7 @@ class TextStats:
     blocks: int = 0
     skipped_preamble: int = 0
     skipped_boilerplate: int = 0
+    skipped_caption: int = 0
     skipped_short: int = 0
     skipped_resume: int = 0
     equations: int = 0
@@ -579,6 +656,21 @@ class TextStats:
     dropped_claims: int = 0
     duplicate_claims: int = 0
     stray_elements: int = 0
+    # Blocks left alone because they have been read as often as they may be.
+    exhausted: int = 0
+    # Prose blocks that were prepared and then not stored, one entry each.
+    lost: list[dict[str, Any]] = field(default_factory=list)
+
+
+def unit_loss(kind: str, evidence_path: str, reason: str, detail: str = "") -> dict[str, Any]:
+    """One prepared unit that did not reach the database, and why.
+
+    `reason` is a fixed word so callers can group without parsing prose:
+    tables use call_failed / rows_unusable / rows_lost, prose blocks use
+    batch_failed / unanswered / unlabeled.  `detail` carries the human sentence
+    -- a count, an API error -- and is never used for control flow.
+    """
+    return {"kind": kind, "evidence_path": evidence_path, "reason": reason, "detail": detail}
 
 
 @dataclass
@@ -591,15 +683,61 @@ class ResumeState:
     `text_paths` comes from claims and text_chunks, `experiment_paths` from
     experiments.  A block index is unique within a section, so no table and no
     text block can ever share an evidence path.
+
+    `previous_lost` is the last run's own report, carried along because the
+    rows alone cannot describe every kind of gap: a table that stored *some* of
+    its rows looks exactly like a complete one to `experiment_paths`.  Only the
+    report says otherwise, and only the report can tell this run to read that
+    table again -- see `partial_paths`.
     """
 
     paper_ids: list[int]
     text_paths: set[str]
     experiment_paths: set[str]
+    previous_lost: list[dict[str, Any]] = field(default_factory=list)
+    # Tables a previous run read and answered with no records at all.  An audit
+    # has no model call, so it cannot reach that verdict -- but it can stop
+    # from contradicting one.
+    previous_empty: list[str] = field(default_factory=list)
+    # The stored spelling of the title, when this run's spelling did not match
+    # it exactly.  The write path has to look the paper up by the spelling that
+    # is actually on the row, or it would insert a second one.
+    matched_title: str | None = None
 
     @property
     def paper_id(self) -> int | None:
         return self.paper_ids[0] if self.paper_ids else None
+
+    @property
+    def partial_paths(self) -> set[str]:
+        """Tables the last run read and could not store completely.
+
+        These are the units that are present *and* wrong: they have rows, so
+        every path-based check considers them done, and only a fresh read of
+        the table can tell what is missing.  Re-reading one means its new rows
+        must replace the old ones, not join them.
+        """
+        return {
+            str(entry.get("evidence_path"))
+            for entry in self.previous_lost
+            if entry.get("reason") in PARTIAL_TABLE_REASONS
+        }
+
+    @property
+    def exhausted_paths(self) -> set[str]:
+        """Units that have already been read as often as they are allowed.
+
+        Every loss entry carries how many times a run has prepared it.  Past
+        the ceiling the unit is left alone: repeating the read buys the same
+        answer at the price of another call.  It stays in the report, so the
+        gap is still visible -- it just stops being retried, and the log says
+        which units those are.
+        """
+        return {
+            str(entry.get("evidence_path"))
+            for entry in self.previous_lost
+            if int(entry.get("attempts") or 0) >= MAX_UNIT_ATTEMPTS
+        }
 
 
 def load_content_tree(path: Path) -> dict[str, Any]:
@@ -617,8 +755,36 @@ def block_content(block: dict[str, Any]) -> str:
     if content is None:
         content = ""
     elif not isinstance(content, str):
-        content = json.dumps(content, ensure_ascii=False)
-    return DATA_URI_RE.sub("[IMAGE DATA REMOVED]", content).strip()
+        content = json.dumps(content, ensure_ascii=False)#变成json字符串，非ASCII不转义
+    return (
+        DATA_URI_RE.sub("[IMAGE DATA REMOVED]", content)
+        .strip()
+        .replace("\x00", "")  # PostgreSQL JSONB rejects NUL
+    )
+#原始：这是一张图片 data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAE=
+#替换后：这是一张图片 [IMAGE DATA REMOVED]
+
+
+def caption_kind(text: str) -> str:
+    """Classify one caption candidate: table_caption, figure_caption or plain_text."""
+    kind = caption_label_kind(text)
+    if kind == "table":
+        return "table_caption"
+    if kind == "figure":
+        return "figure_caption"
+    return "plain_text"
+
+
+def caption_texts(block: dict[str, Any]) -> tuple[str, ...]:
+    """The caption candidates stored on a block, accepting the old string form."""
+    raw = block.get("caption")
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return ()
+    return tuple(
+        text.strip() for text in raw if isinstance(text, str) and text.strip()
+    )
 
 
 def block_text(block: dict[str, Any]) -> str:
@@ -627,29 +793,18 @@ def block_text(block: dict[str, Any]) -> str:
         return ""
 
     content = block_content(block)
-    caption = block.get("caption")
-    caption = caption.strip() if isinstance(caption, str) else ""
+    captions = caption_texts(block)
 
     if block.get("type") == "table":
-        return f"Caption: {caption}\n\n{content}" if caption else content
-    if caption:
-        return f"{content}\n\nCaption: {caption}".strip()
+        if not captions:
+            return content
+        labelled = "\n".join(
+            f"[C{position}] {text}" for position, text in enumerate(captions, 1)
+        )
+        return f"CAPTION CANDIDATES:\n{labelled}\n\n{content}"
+    if captions:
+        return f"{content}\n\nCaption: {'; '.join(captions)}".strip()
     return content
-
-
-def neighbour_text(blocks: list[dict[str, Any]], index: int, step: int) -> str | None:
-    """Nearest prose block in one direction, stopping at another table."""
-    position = index + step
-    while 0 <= position < len(blocks):
-        block = blocks[position]
-        btype = block.get("type")
-        if btype == "text":
-            text = block_content(block)
-            return text[:CONTEXT_MAX_CHARS] if text else None
-        if btype == "table":
-            return None
-        position += step
-    return None
 
 
 def build_table_units(tree: dict[str, Any]) -> list[TableUnit]:
@@ -658,23 +813,20 @@ def build_table_units(tree: dict[str, Any]) -> list[TableUnit]:
     for section in tree["sections"]:
         title = section.get("sec_title") or ""
         if REFERENCE_SECTION_RE.search(title):
-            continue
+            continue#参考文献、致谢等，跳过该section
         blocks = section.get("blocks") or []
-        for index, block in enumerate(blocks):
+        for index, block in enumerate(blocks):#enumerate为每个元素生成一个索引-元素对（tuple）
             if block.get("type") != "table":
                 continue
             table = block_content(block)
             if not table:
                 continue
-            caption = block.get("caption")
             units.append(
                 TableUnit(
                     sec_title=title,
                     block_index=index,
-                    caption=caption.strip() if isinstance(caption, str) else "",
+                    captions=caption_texts(block),
                     table=table,
-                    preceding=neighbour_text(blocks, index, -1),
-                    following=neighbour_text(blocks, index, +1),
                 )
             )
     return units
@@ -695,9 +847,22 @@ def build_text_blocks(
     availability, ...), which carry neither technical content nor claims.  The
     Preamble (title, authors, affiliations, licence) is front matter and is
     skipped unless --include-preamble is given; the metadata stage reads it
-    separately for the author list.
+    separately for the author list.  Caption lines stay in the text stream for
+    the table stage but are not prose, so a numbered caption label, or a text
+    that is one of a table's caption candidates, is skipped here.
     """
     blocks_out: list[TextBlock] = []
+    # Caption lines stay in the text stream so the table stage can see them,
+    # but they are not prose: labelling them would put the same text in both
+    # experiments and text_chunks.  Both a numbered label and an exact copy of
+    # a table's unlabelled candidate are skipped.
+    caption_set: set[str] = set()
+    for section in tree["sections"]:
+        if not isinstance(section, dict):
+            continue
+        for block in section.get("blocks") or []:
+            if isinstance(block, dict) and block.get("type") == "table":
+                caption_set.update(caption_texts(block))
     for section in tree["sections"]:
         if not isinstance(section, dict):
             continue
@@ -712,6 +877,12 @@ def build_text_blocks(
                 continue
             text = block_content(block)
             if not text:
+                continue
+            if caption_label_kind(text):
+                stats.skipped_caption += 1
+                continue
+            if text.strip() in caption_set:
+                stats.skipped_caption += 1
                 continue
             if BOILERPLATE_RE.search(text):
                 stats.skipped_boilerplate += 1
@@ -866,6 +1037,8 @@ class LLMClient:
         max_retries: int,
         max_tokens: int,
         enable_thinking: bool | None = None,
+        before_request: Callable[[], None] | None = None,
+        on_usage: Callable[[Any], None] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -874,6 +1047,8 @@ class LLMClient:
         self.max_retries = max_retries
         self.max_tokens = max_tokens
         self.enable_thinking = enable_thinking
+        self.before_request = before_request
+        self.on_usage = on_usage
 
         # The SDK resolves the compatible-mode endpoint from this module-level
         # global; there is no per-call override, so --base-url is applied here.
@@ -897,8 +1072,12 @@ class LLMClient:
         if self.enable_thinking is not None:
             kwargs["extra_body"] = {"enable_thinking": self.enable_thinking}
 
+        if self.before_request is not None:
+            self.before_request()
+
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
+            retry_after: float | None = None
             try:
                 response = Completions.create(**kwargs)
             except Exception as exc:  # transport errors raised by the SDK
@@ -908,25 +1087,37 @@ class LLMClient:
                 if status == 200:
                     content = _completion_text(response)
                     if content is not None:
+                        if self.on_usage is not None:
+                            try:
+                                self.on_usage(
+                                    getattr(response, "usage", None)
+                                )
+                            except Exception as exc:
+                                LOG.warning("could not record usage: %s", exc)
                         return content
                     last_error = LLMError("empty completion content")
                 else:
                     error = LLMError(f"HTTP {status}: {_chat_error(response)}")
                     if status not in self.RETRY_STATUS:
                         raise error
+                    retry_after = retry_after_seconds(
+                        getattr(response, "headers", None)
+                    )
                     last_error = error
 
             if attempt < self.max_retries:
-                self._backoff(attempt, last_error)
+                self._backoff(attempt, last_error, retry_after)
 
         raise LLMError(
             f"API call failed after {self.max_retries + 1} attempts: {last_error}"
         )
 
     @staticmethod
-    def _backoff(attempt: int, error: Exception) -> None:
-        delay = min(2**attempt, 30)
-        LOG.warning("API error (%s); retrying in %ds", error, delay)
+    def _backoff(
+        attempt: int, error: Exception, retry_after: float | None = None
+    ) -> None:
+        delay = delay_for(attempt, cap=30.0, retry_after=retry_after)
+        LOG.warning("API error (%s); retrying in %.1fs", error, delay)
         time.sleep(delay)
 
     def chat_json(
@@ -1172,9 +1363,9 @@ ABSTRACT SECTION:
 
 TABLE_SYSTEM = (
     "You are a meticulous table extraction engine for empirical results in "
-    "scientific papers. You receive exactly one table plus its caption and at "
-    "most one adjacent paragraph. You output only valid JSON, with no prose and "
-    "no Markdown fences. Never invent numbers."
+    "scientific papers. You receive exactly one table plus one or two caption "
+    "candidates (the nearest text above and below it). You output only valid "
+    "JSON, with no prose and no Markdown fences. Never invent numbers."
     + JSON_ESCAPE_RULES
 )
 
@@ -1189,6 +1380,8 @@ Return a single JSON object with exactly this schema:
       "task": string|null,
       "dataset": string|null,
       "model_name": string,
+      "source_row": string,
+      "column_key": string|null,
       "metric": string,
       "value": number,
       "is_ours": boolean,
@@ -1196,6 +1389,7 @@ Return a single JSON object with exactly this schema:
       "domain_specific": object|null
     }
   ],
+  "caption_used": string|null,
   "special_rules_report": {
     "has_blank_cells": boolean,
     "blank_cell_meaning": string|null,
@@ -1214,7 +1408,7 @@ Return a single JSON object with exactly this schema:
 }
 
 ISOLATION
-- The TABLE is the ONLY source of result values. The caption and adjacent paragraphs are context: use them to interpret headers, task names and blank cells, never as a source of extra numbers.
+- The TABLE is the ONLY source of result values. The caption candidates are context: use them to interpret headers, task names and blank cells, never as a source of extra numbers.
 - If a value is not printed in the table, do not emit it.
 
 COLUMN COVERAGE (most important)
@@ -1230,6 +1424,13 @@ ROW COVERAGE (mandatory)
 - The same model name legitimately appears several times, each under a different training setting or on a different subset of the evaluation data. Whenever the training setting, the dataset subset or any other distinguishing cell differs, you MUST emit a separate record for each row.
 - Two rows are the same record ONLY when every one of their cells is identical. A different Training cell, a different dataset column or a different value always means two records.
 - Worked example: in a table whose Training column offers "WSJ only, discriminative" and "semi-supervised", a parser listed under both settings gets TWO records, one per setting -- even though its name is printed twice. Put that setting in `domain_specific` as {"training_setting": "..."} so the two records stay distinguishable.
+
+ROW AND COLUMN IDENTITY (mandatory)
+- `source_row` names the printed row this record came from: the row's label from the first column, e.g. "CIFAR10", "AutoAugment | RandAugment", "CNN(16x)". Do not use the whole row of numbers, or the column-header row, as `source_row`.
+- `column_key` names the printed column when a row has several result columns or conditions, e.g. a column headed "0.05", "0.07", "EN-DE" or "accuracy". It may be null when the row has one value per metric.
+- Emit one record per (printed row, column, metric). Two cells with the same number in different rows or columns are still different cells: give them different `source_row` / `column_key` values, never merge them.
+- Do not emit records for header rows, group labels such as "Methods using ViT-B:", blank rows, or rows whose only numbers are configuration values (#Epochs, #Crops, batch size, learning rate).
+- `source_row` and `column_key` are structural metadata, not reported numbers. The table is still the only source of values.
 
 CROSS-CELL NUMBERS (mandatory)
 - One number is often split across two adjacent cells: the first cell ends with a multiplication sign ("3.3 ·", "2.0 ×", "3.3 *", "3.3 x", "3.3 \\times") and the next cell holds only the exponent, usually as a superscript ("10<sup>18</sup>", "10^18", "10^{18}").
@@ -1277,7 +1478,7 @@ RECORD SHAPE AND HYPERPARAMETERS
 
 NAMES
 - `model_name`: the model/configuration exactly as written. For rowspan group labels such as (A), (B), (C), prefix them, e.g. "(A) h=1"; use the base row's label exactly ("base").
-- `task`: the task evaluated by this table, inferred from the caption/section (e.g. "Machine Translation", "Constituency Parsing").
+- `task`: the task evaluated by this table, inferred from the caption candidates/section (e.g. "Machine Translation", "Constituency Parsing").
 - `dataset`: the evaluation dataset as written or implied by the column (e.g. "newstest2014 EN-DE", "WSJ 23", "dev"). null if genuinely absent.
 - `metric`: the metric name (e.g. "BLEU", "PPL", "F1", "Training Cost (FLOPs)", "params*10^6").
 - `is_ours`: true only for rows belonging to this paper's own model/variants (base/big/(A)... rows of its own architecture); false for cited baselines.
@@ -1288,14 +1489,14 @@ DOMAIN-SPECIFIC
 BLANK CELLS: TWO KINDS OF COLUMNS
 Before reading values, classify EVERY metric column into one of two kinds:
 - evaluation_metric: a measured outcome of running the model (BLEU, PPL, F1, accuracy, WER, win-rate). A blank means that variant was not evaluated in that cell: blank_meaning "not_tested" or "not_reported". Such blanks must never be filled.
-- intrinsic_attribute: a property determined by the model configuration itself, not by a training/evaluation run (params, FLOPs, training cost, memory footprint, inference latency). A blank here usually means the value is identical to the base model's: blank_meaning "inherits_base" when the caption or adjacent paragraph says so, else "not_reported".
+- intrinsic_attribute: a property determined by the model configuration itself, not by a training/evaluation run (params, FLOPs, training cost, memory footprint, inference latency). A blank here usually means the value is identical to the base model's: blank_meaning "inherits_base" when a caption candidate says so, else "not_reported".
 - Emit one `column_blank_rules` entry per metric column, using the column header exactly as printed after joining multi-level headers (e.g. "params*10^6", "Training Cost (FLOPs)", "BLEU").
 - A column that is only partly blank is still classified once; the rule describes what its blanks mean.
 - If a column has no blanks, you may omit it from `column_blank_rules` or include it with the meaning that would apply; never invent an "inherits_base" rule for an evaluation metric.
 
 SPECIAL RULES REPORT
 - `has_blank_cells`: true if any data cell is blank.
-- `blank_cell_meaning`: if the caption or adjacent paragraph explicitly explains what a blank means, quote it verbatim; otherwise null.
+- `blank_cell_meaning`: if a caption candidate explicitly explains what a blank means, quote it verbatim; otherwise null.
 - `blanks_inherit_base`: true ONLY when the text explicitly says blank/unlisted values equal the base model or default configuration (e.g. "Unlisted values are identical to those of the base model"). false when blanks mean "not reported", "not tested", "N/A", or nothing is said.
 - `base_model_name`: exact `model_name` of the base row when blanks_inherit_base is true; otherwise null.
 - `columns_traversed`: every data column header, left to right, that you processed.
@@ -1305,13 +1506,15 @@ SPECIAL RULES REPORT
 Return ONLY the JSON object. No prose, no Markdown fences.
 
 SECTION: {SECTION}
-CAPTION: {CAPTION}
 
-PRECEDING PARAGRAPH (context only):
-{PREV}
+CAPTION CANDIDATES (the nearest text above and below the table, in document order):
+{CAPTIONS}
 
-FOLLOWING PARAGRAPH (context only):
-{NEXT}
+CAPTION RULES
+- kind=table_caption is a numbered "Table N:" line. kind=figure_caption is a numbered "Figure N:" line; it may describe a multi-panel figure of which this table is one panel. kind=plain_text is unlabelled prose, often an introduction that covers several tables.
+- If two candidates are given, exactly one of them describes this table (or neither). Choose by matching the candidate's labels, metrics and model names against the table's own headers and rows. A candidate that contradicts the table is not its caption.
+- A caption may define metrics, abbreviations, default settings and what a blank cell means. Use those definitions when naming fields and filling `domain_specific`. Never take a result number from a candidate.
+- Report the candidate you used verbatim in `caption_used`; use null when neither describes this table.
 
 TABLE:
 {TABLE}
@@ -1373,14 +1576,26 @@ def metadata_prompt(title: str, front_matter: str, abstract: str) -> str:
     )
 
 
+def render_caption_candidates(captions: tuple[str, ...]) -> str:
+    """The candidate list exactly as the table prompt shows it.
+
+    The kind is written next to each candidate so the model can weigh a
+    numbered table caption above a figure caption above unlabelled prose.
+    """
+    if not captions:
+        return "(none)"
+    return "\n".join(
+        f"[C{position}] kind={caption_kind(text)}: {text[:CONTEXT_MAX_CHARS]}"
+        for position, text in enumerate(captions, 1)
+    )
+
+
 def table_prompt(unit: TableUnit, paper_title: str, max_chars: int) -> str:
-    """Build a prompt containing this table and nothing but its neighbours."""
+    """Build a prompt containing this table and its caption candidates."""
     return (
         TABLE_TEMPLATE.replace("{PAPER_TITLE}", paper_title or "(unknown)")
         .replace("{SECTION}", unit.sec_title or "(unknown)")
-        .replace("{CAPTION}", unit.caption or "(none)")
-        .replace("{PREV}", unit.preceding or "(none)")
-        .replace("{NEXT}", unit.following or "(none)")
+        .replace("{CAPTIONS}", render_caption_candidates(unit.captions))
         .replace("{TABLE}", truncate(unit.table, max_chars))
     )
 
@@ -1481,7 +1696,7 @@ E_NOTATION_RE = re.compile(r"^([+-]?\d+(?:\.\d+)?)\s*[eE]\s*([+-]?\d+)$")
 SUP_RE = re.compile(r"<sup>\s*([+-]?\d+)\s*</sup>", re.IGNORECASE)
 
 
-def parse_numeric(value: Any) -> float:
+def parse_numeric(value: Any) -> float:#数值归一化
     """Coerce a model-supplied value to float, including scientific notation.
 
     Accepts numbers already parsed by JSON, "3.3e18", and strings such as
@@ -1762,6 +1977,16 @@ def build_experiment_shell(
         )
         is_ours = False
 
+    domain_specific = sanitise_json(as_dict(row.get("domain_specific")))
+    source_row = as_str(row.get("source_row"))
+    if source_row:
+        domain_specific = dict(domain_specific or {})
+        domain_specific.setdefault("row_key", source_row)
+    column_key = as_str(row.get("column_key"))
+    if column_key:
+        domain_specific = dict(domain_specific or {})
+        domain_specific.setdefault("column_key", column_key)
+
     return {
         "exp_group_id": group_id,
         "task": as_str(row.get("task")),
@@ -1771,7 +1996,7 @@ def build_experiment_shell(
         "value": None,
         "hyperparams": sanitise_json(as_dict(row.get("hyperparams"))),
         "is_ours": is_ours,
-        "domain_specific": sanitise_json(as_dict(row.get("domain_specific"))),
+        "domain_specific": domain_specific,
         # The block we sent is authoritative, not the model's copy of the path.
         "evidence_path": unit.evidence_path,
     }
@@ -2304,6 +2529,8 @@ def experiment_key(row: dict[str, Any]) -> tuple[Any, ...]:
     def norm(value: Any) -> Any:
         return " ".join(str(value).lower().split()) if value is not None else ""
 
+    domain = row.get("domain_specific")
+    row_key = domain.get("row_key") if isinstance(domain, dict) else None
     return tuple(
         norm(row.get(field))
         for field in (
@@ -2315,6 +2542,7 @@ def experiment_key(row: dict[str, Any]) -> tuple[Any, ...]:
             "is_ours",
             json.dumps(row.get("hyperparams"), sort_keys=True, ensure_ascii=False),
             json.dumps(row.get("domain_specific"), sort_keys=True, ensure_ascii=False),
+            row_key,
         )
     )
 
@@ -2772,47 +3000,217 @@ def count_table_data_rows(table: str) -> int | None:
     return _markdown_data_rows(table)
 
 
-def check_table_rows(unit: TableUnit, record_count: int) -> dict[str, Any]:
-    """Compare how many records the model returned with the table's own rows.
+def check_table_rows(
+    unit: TableUnit,
+    record_count: int,
+    *,
+    answered_empty: bool = False,
+    ledger: Ledger | None = None,
+    raw_count: int | None = None,
+    invalid_rows: int = 0,
+    identity_missing: int = 0,
+    duplicates: int = 0,
+    conflicts: int = 0,
+    covered_rows: int | None = None,
+) -> dict[str, Any]:
+    """Compare what the model emitted with the table's printed data rows.
 
-    Warns when rows appear to have been lost: either the model returned fewer
-    records than there are data rows, or it returned none at all from a table
-    that is not pure theory.  Theory tables (Complexity, O(n^2)) are exempt,
-    because they carry no measurable value to report.
+    `record_count` is what was kept after identity dedupe.  The ledger supplies
+    the denominator: rows with a numeric value in a metric column, excluding
+    headers, group labels and blank rows.  A table with no metric column is a
+    sample/theory table and is exempt.
+
+    When a row's label names several metrics and each result cell prints that
+    many numbers (``accuracy uniformity tolerance`` + ``79.75 3.86 0.04``),
+    row coverage alone cannot see a partly read cell.  For those rows the check
+    also compares `record_count` with the ledger's printed value count and
+    reports `values_lost` on a shortfall.
+
+    A shortfall is only a model row loss when every emitted record had a row
+    identity.  A record the Python side could not tie to a printed row
+    (`identity_missing`) or two records claiming the same row with different
+    values (`row_conflict`) is a metadata problem, not a model omission; it is
+    reported separately so `--resume` can re-read the table with the prompt
+    that asks for `source_row`.
     """
-    data_rows = count_table_data_rows(unit.table)
+    ledger = ledger or classify_table(unit.table)
     theoretical = bool(THEORETICAL_TABLE_RE.search(unit.table))
+    data_rows = (
+        count_table_data_rows(unit.table)
+        if ledger.table_type in ("unparseable", "empty")
+        or ledger.confidence == "ambiguous"
+        else ledger.counts.get("data")
+    )
     check: dict[str, Any] = {
+        "version": 2,
         "table_data_rows": data_rows,
+        "table_values": ledger.value_count,
+        "multi_metric_rows": ledger.multi_metric_rows,
         "model_records": record_count,
+        "raw_model_rows": raw_count,
+        "covered_rows": covered_rows,
+        "invalid_rows": invalid_rows,
+        "identity_missing": identity_missing,
+        "duplicates": duplicates,
+        "conflicts": conflicts,
+        "table_type": ledger.table_type,
+        "row_source": "legacy" if ledger.confidence == "ambiguous" else "ledger",
         "theoretical": theoretical,
         "lost_rows": None,
+        "lost_values": None,
+        "loss_reason": None,
         "warned": False,
+        "verdict": "complete",
     }
     if data_rows is None:
         check["reason"] = "row count not recognised"
+        check["verdict"] = "unknown"
         return check
 
-    if record_count > 0 and record_count < data_rows:
-        check["lost_rows"] = data_rows - record_count
+    if answered_empty and record_count == 0 and not identity_missing:
+        check["reason"] = "the model read it and returned no records"
+        check["verdict"] = "read_empty"
+        return check
+
+    if ledger.table_type in ("qualitative", "theory", "empty") or data_rows == 0:
+        check["reason"] = f"{ledger.table_type} table, no data rows expected"
+        check["verdict"] = "exempt"
+        return check
+
+    if conflicts:
+        check["loss_reason"] = "row_conflict"
+        check["verdict"] = "needs_review"
+        check["warned"] = True
+        check["reason"] = f"{conflicts} row(s) carry conflicting values"
+        LOG.warning(
+            "WARNING: 表格行身份冲突！%d 组同一行同一指标出现不同值 (%s)",
+            conflicts,
+            unit.evidence_path,
+        )
+        return check
+
+    if identity_missing:
+        check["loss_reason"] = "identity_missing"
+        check["verdict"] = "identity_missing"
+        check["warned"] = True
+        check["reason"] = (
+            f"{identity_missing} record(s) could not be tied to a printed row"
+        )
+        LOG.warning(
+            "WARNING: 表格行身份缺失！%d 条记录没有 source_row 且无法匹配 (%s)",
+            identity_missing,
+            unit.evidence_path,
+        )
+        return check
+
+    covered = record_count if covered_rows is None else covered_rows
+    if covered < data_rows:
+        check["lost_rows"] = data_rows - covered
+        check["loss_reason"] = "rows_lost"
+        check["verdict"] = "rows_lost"
         check["warned"] = True
         LOG.warning(
-            "WARNING: 表格行数丢失！原表 %d 行，模型仅返回 %d 行 (%s)",
+            "WARNING: 表格行数丢失！原表 %d 行，模型覆盖 %d 行 (%s)",
             data_rows,
+            covered,
+            unit.evidence_path,
+        )
+    elif (
+        ledger.multi_metric_rows
+        and ledger.value_count
+        and record_count < ledger.value_count
+    ):
+        # Every printed row can be covered while a cell that holds several
+        # metrics ("79.75 3.86 0.04") is only partly read.  Row coverage cannot
+        # see this, so compare the kept records with the printed values.
+        check["lost_values"] = ledger.value_count - record_count
+        check["loss_reason"] = "values_lost"
+        check["verdict"] = "values_lost"
+        check["warned"] = True
+        check["reason"] = (
+            f"table prints {ledger.value_count} metric value(s) across "
+            f"{ledger.multi_metric_rows} multi-metric row(s), "
+            f"{record_count} stored"
+        )
+        LOG.warning(
+            "WARNING: 表格指标值丢失！原表 %d 个值，模型覆盖 %d 个 (%s)",
+            ledger.value_count,
             record_count,
             unit.evidence_path,
         )
-    elif record_count == 0 and data_rows > 0 and not theoretical:
-        check["lost_rows"] = data_rows
-        check["warned"] = True
-        LOG.warning(
-            "WARNING: 表格行数丢失！原表 %d 行，模型返回 0 行 (%s)",
-            data_rows,
-            unit.evidence_path,
+    elif invalid_rows or duplicates:
+        check["verdict"] = "complete_filtered"
+        check["reason"] = (
+            f"{invalid_rows} invalid row(s) and {duplicates} duplicate(s) "
+            "filtered by row identity"
         )
-    elif record_count == 0 and theoretical:
-        check["reason"] = "theoretical table, no records expected"
     return check
+
+
+def table_unit_loss(
+    unit: TableUnit, report: dict[str, Any], dropped_rows: int
+) -> dict[str, Any] | None:
+    """Why this table added no usable rows, or None when it behaved.
+
+    Four ways a table loses data, and they are worth telling apart because
+    they call for different responses:
+
+      * `call_failed` -- the call failed after every retry, so nothing was ever
+        read.  Retrying the run is what fixes this.
+      * `rows_unusable` -- the model returned rows and Python threw some away: a
+        row with no `model_name` has no subject and a row with no number has no
+        measurement (`normalise_experiment_row`).  The table was read and part
+        of its content was lost, so only a better prompt or a narrower table
+        helps.
+      * `rows_lost` -- the model returned fewer records than the table visibly
+        prints rows for, which is what `check_table_rows` already detects.
+      * `values_lost` -- every printed row is covered but a multi-metric cell
+        ("79.75 3.86 0.04") was only partly read.  Row coverage cannot see
+        this; `check_table_rows` compares the kept records with the printed
+        values for this case.
+
+    A table the model read and found nothing in is *not* a loss.  Sample dumps,
+    checklists and pure-theory tables carry no measurable value, and counting
+    them as missing would bury the real gaps in noise.
+
+    One entry per unit, so a loss count equals a number of tables.
+    """
+    error = report.get("error")
+    check = report.get("row_check") or {}
+    detail: list[str] = []
+    if dropped_rows:
+        detail.append(f"{dropped_rows} model row(s) unusable")
+    if check.get("table_data_rows") is not None:
+        detail.append(
+            f"table prints {check['table_data_rows']} row(s), "
+            f"{check.get('model_records', 0)} kept, "
+            f"{check.get('raw_model_rows') if check.get('raw_model_rows') is not None else '?'} "
+            "returned"
+        )
+    if check.get("identity_missing"):
+        detail.append(f"{check['identity_missing']} row(s) without identity")
+    if check.get("conflicts"):
+        detail.append(f"{check['conflicts']} conflicting row(s)")
+    if check.get("table_values") and check.get("multi_metric_rows"):
+        detail.append(
+            f"table prints {check['table_values']} value(s), "
+            f"{check.get('model_records', 0)} stored"
+        )
+    joined = "; ".join(detail)
+
+    if error:
+        return unit_loss("table", unit.evidence_path, "call_failed", str(error))
+    if dropped_rows:
+        return unit_loss("table", unit.evidence_path, "rows_unusable", joined)
+    if check.get("loss_reason") == "identity_missing":
+        return unit_loss("table", unit.evidence_path, "identity_missing", joined)
+    if check.get("loss_reason") == "row_conflict":
+        return unit_loss("table", unit.evidence_path, "row_conflict", joined)
+    if check.get("loss_reason") == "values_lost":
+        return unit_loss("table", unit.evidence_path, "values_lost", joined)
+    if check.get("warned"):
+        return unit_loss("table", unit.evidence_path, "rows_lost", joined)
+    return None
 
 
 def row_warnings_from_reports(
@@ -2827,8 +3225,10 @@ def row_warnings_from_reports(
                 {
                     "evidence_path": report.get("evidence_path"),
                     "table_data_rows": check.get("table_data_rows"),
+                    "table_values": check.get("table_values"),
                     "model_records": check.get("model_records"),
                     "lost_rows": check.get("lost_rows"),
+                    "lost_values": check.get("lost_values"),
                 }
             )
     return warnings
@@ -2886,13 +3286,72 @@ def extract_metadata(client: LLMClient, tree: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def resolve_table_row(
+    raw_row: Any, ledger: Ledger
+) -> tuple[str, str | None]:
+    """Tie one model record to a printed row.
+
+    Returns ("data", row_key), ("invalid", None) for a header/group/blank row,
+    or ("unknown", None) when the record cannot be tied to a row.  "unknown"
+    is deliberately not an error at this point: the record is kept and counted
+    as identity_missing, and the next run asks the model for `source_row`.
+    """
+    if not isinstance(raw_row, dict):
+        return "unknown", None
+
+    source = as_str(raw_row.get("source_row"))
+    source_norm = normalise_row(source) if source else ""
+    if source_norm:
+        for ref in ledger.data_rows:
+            identity_norm = normalise_row(ref.get("identity") or "")
+            signature_norm = normalise_row(ref.get("signature") or "")
+            if source_norm == identity_norm or (
+                signature_norm and source_norm in signature_norm
+            ):
+                return "data", str(ref.get("signature") or ref.get("identity") or source)
+
+        for row in ledger.rows:
+            row_norm = normalise_row(" ".join(cell.text for cell in row.cells))
+            if row_norm and (
+                source_norm in row_norm or row_norm in source_norm
+            ):
+                # The model gave a real printed row, but it is a header/group/
+                # blank row: this record is not a result row.
+                return "invalid", None
+        return "unknown", None
+
+    # No source_row: the value can still identify the row when it is unique.
+    metric = normalise_row(as_str(raw_row.get("metric")) or "")
+    value = normalise_row(str(raw_row.get("value", "")))
+    if metric and value:
+        matches: dict[int, dict[str, Any]] = {}
+        for ref in ledger.data_rows:
+            for item in ref.get("metrics") or []:
+                if (
+                    normalise_row(str(item.get("header") or "")) == metric
+                    and normalise_row(str(item.get("value") or "")) == value
+                ):
+                    matches[id(ref)] = ref
+                    break
+        if len(matches) == 1:
+            ref = next(iter(matches.values()))
+            return "data", str(ref.get("signature") or ref.get("identity") or "")
+    return "unknown", None
+
+
 def extract_experiments(
     client: LLMClient,
     tree: dict[str, Any],
     args: argparse.Namespace,
     resume: ResumeState | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    journal: Journal | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Stats]:
     """Run one isolated LLM call per table, then apply Python-only repairs.
+
+    Returns the rows, the per-table reports and the counters.  The counters and
+    the reports leave the stage because the run has to be able to say, after
+    the rows are committed, which tables did not survive -- see
+    `build_extraction_report`.
 
     A table whose call fails after every retry is skipped and reported; the
     rest of the paper is still extracted.  If *every* table fails the run is
@@ -2916,16 +3375,39 @@ def extract_experiments(
 
     total_units = len(units)
     if resume is not None:
-        units = [
-            unit for unit in units if unit.evidence_path not in resume.experiment_paths
+        # A table is skipped when its rows are all in -- and read again when
+        # the last report says they are not.  The path is present in both
+        # cases, so the report is the only thing that can tell them apart.
+        partial = resume.partial_paths
+        exhausted = resume.exhausted_paths
+        wanted = [
+            unit
+            for unit in units
+            if unit.evidence_path not in resume.experiment_paths
+            or unit.evidence_path in partial
         ]
+        units = [unit for unit in wanted if unit.evidence_path not in exhausted]
         stats.skipped_resume = total_units - len(units)
+        stats.exhausted = len(wanted) - len(units)
+        stats.reread = sum(
+            1 for unit in units if unit.evidence_path in resume.experiment_paths
+        )
         LOG.info(
-            "Resume: %d of %d table(s) already in the database; %d left to extract",
+            "Resume: %d of %d table(s) already stored (database or journal; "
+            "%d of them stored incompletely and read again); %d left to extract",
             stats.skipped_resume,
             total_units,
+            stats.reread,
             len(units),
         )
+        if stats.exhausted:
+            LOG.warning(
+                "%d table(s) have already been read %d times and are not "
+                "retried; --replace re-extracts the whole paper if they are "
+                "still needed",
+                stats.exhausted,
+                MAX_UNIT_ATTEMPTS,
+            )
 
     if not units:
         LOG.info(
@@ -2934,31 +3416,30 @@ def extract_experiments(
             total_units,
             stats.skipped_resume,
         )
-        return [], []
+        return [], [], stats
 
     LOG.info("Experiment sources: %d table(s); prose is excluded", len(units))
 
     rows: list[dict[str, Any]] = []
     reports: list[dict[str, Any]] = []
-    seen: set[tuple[Any, ...]] = set()
     last_table_error: Exception | None = None
 
     for position, unit in enumerate(units, start=1):
         LOG.info(
-            "[%d/%d] %s, block %d (%d chars; context: prev=%s next=%s)",
+            "[%d/%d] %s, block %d (%d chars; caption candidates: %d)",
             position,
             len(units),
             unit.sec_title,
             unit.block_index,
             len(unit.table),
-            "yes" if unit.preceding else "no",
-            "yes" if unit.following else "no",
+            len(unit.captions),
         )
 
         report: dict[str, Any] = {
             "evidence_path": unit.evidence_path,
             "sec_title": unit.sec_title,
-            "caption": unit.caption or None,
+            "captions": list(unit.captions) or None,
+            "caption_used": None,
             "table_chars": len(unit.table),
             "group_id": None,
             "record_count": 0,
@@ -2982,6 +3463,14 @@ def extract_experiments(
             last_table_error = exc
             report["error"] = str(exc)
             reports.append(report)
+            # Recorded here rather than after the answer is processed: this
+            # branch skips the rest of the loop body, so a failed call would
+            # otherwise leave no entry at all -- the paper would report itself
+            # complete with a table missing, which is the whole thing the
+            # report exists to prevent.
+            loss = table_unit_loss(unit, report, 0)
+            if loss is not None:
+                stats.lost.append(loss)
             LOG.error(
                 "Table %d/%d failed after every retry, skipping it: %s",
                 position,
@@ -2993,7 +3482,43 @@ def extract_experiments(
         group_id = str(uuid.uuid4())
         report["group_id"] = group_id
 
+        # Which candidate the model treated as the caption.  Kept for
+        # traceability, and checked against the candidates it was given so a
+        # paraphrased or invented caption is visible in the log.
+        chosen = raw.get("caption_used")
+        if isinstance(chosen, str) and chosen.strip():
+            chosen = " ".join(chosen.split())
+            report["caption_used"] = chosen
+            if not any(
+                chosen in " ".join(candidate.split())
+                for candidate in unit.captions
+            ):
+                LOG.warning(
+                    "Model chose a caption that is not one of the candidates "
+                    "(%s): %r",
+                    unit.evidence_path,
+                    chosen[:120],
+                )
+
+        # Only ambiguous tables are worth a line of their own; a table with a
+        # single candidate has nothing to choose between.
+        if len(unit.captions) == 2:
+            LOG.info(
+                "Table %d/%d caption chosen: %r",
+                position,
+                len(units),
+                report["caption_used"] or "(none)",
+            )
+
         raw_records = raw.get("records")
+        # An explicitly empty array is the model saying "I read this table and
+        # there is nothing measurable in it" -- which the prompt asks for, in as
+        # many words.  That verdict outranks the row-count heuristic below: the
+        # heuristic sees rows printed and no records stored and calls it a gap,
+        # while sample dumps, checklists and pure-theory tables are exactly
+        # that shape.  A *missing* records key is not the same answer -- the
+        # model failed to answer in the expected shape -- so it stays a gap.
+        answered_empty = isinstance(raw_records, list) and not raw_records
         if not isinstance(raw_records, list):
             LOG.warning(
                 "Model returned no 'records' array for %s (keys: %s)",
@@ -3002,9 +3527,22 @@ def extract_experiments(
             )
             raw_records = []
 
+        ledger = classify_table(unit.table)
         group_rows: list[dict[str, Any]] = []
         embedded_total = 0
+        dropped_here = 0
+        invalid_here = 0
+        identity_missing_here = 0
         for raw_row in raw_records:
+            kind, row_key = resolve_table_row(raw_row, ledger)
+            if kind == "invalid":
+                invalid_here += 1
+                continue
+            if kind == "data" and row_key and isinstance(raw_row, dict):
+                raw_row = dict(raw_row)
+                raw_row["source_row"] = row_key
+            elif kind == "unknown":
+                identity_missing_here += 1
             record = normalise_experiment_row(raw_row, unit, group_id)
             embedded = embedded_metric_records(raw_row, unit, group_id)
             if record is not None:
@@ -3013,16 +3551,10 @@ def extract_experiments(
             embedded_total += len(embedded)
             if record is None and not embedded:
                 stats.dropped += 1
+                dropped_here += 1
 
         report["embedded_metric_records"] = embedded_total
         report["sibling_rows_synchronised"] = synchronise_row_metadata(group_rows)
-
-        # Compare what the model returned with the rows the table itself
-        # prints.  Measured before the fill steps below, those only ever add
-        # rows and would mask a shortfall.
-        report["row_check"] = check_table_rows(unit, len(group_rows))
-        if report["row_check"]["warned"]:
-            stats.row_warnings += 1
 
         rules = normalise_special_rules(raw.get("special_rules_report"))
         report["special_rules_report"] = rules
@@ -3042,19 +3574,95 @@ def extract_experiments(
         report["fill_metrics"] = fill_inherited_metrics(group_rows, rules)
         stats.inherited_metric_rows += report["fill_metrics"]["records_filled"]
 
+        # Dedupe by printed-row identity, not by field values.  Two printed
+        # rows may carry the same number (14.2, PeCo) and are still two rows;
+        # only the same (row, metric, dataset) is a duplicate.  A record whose
+        # row identity is missing is kept and reported, never dropped blindly.
         kept = 0
+        kept_rows: list[dict[str, Any]] = []
+        seen_rows: dict[tuple[Any, ...], Any] = {}
+        deduped_here = 0
+        conflicts_here = 0
+        covered: set[str] = set()
         for record in group_rows:
-            key = experiment_key(record)
-            if not args.keep_duplicates:
-                if key in seen:
-                    stats.deduped += 1
-                    continue
-                seen.add(key)
+            domain = record.get("domain_specific")
+            row_key = (
+                str(domain.get("row_key"))
+                if isinstance(domain, dict) and domain.get("row_key")
+                else ""
+            )
+            column_key = (
+                str(domain.get("column_key"))
+                if isinstance(domain, dict) and domain.get("column_key")
+                else ""
+            )
+            if row_key:
+                key = (
+                    unit.evidence_path,
+                    row_key,
+                    record.get("model_name"),
+                    column_key,
+                    record.get("metric"),
+                    record.get("dataset"),
+                )
+                if key in seen_rows:
+                    if not args.keep_duplicates:
+                        if seen_rows[key] == record.get("value"):
+                            stats.deduped += 1
+                            deduped_here += 1
+                            continue
+                        conflicts_here += 1
+                        merged = dict(domain or {})
+                        merged["row_conflict"] = True
+                        record["domain_specific"] = merged
+                else:
+                    seen_rows[key] = record.get("value")
             rows.append(record)
+            kept_rows.append(record)
             kept += 1
+            if row_key:
+                covered.add(row_key)
 
         report["record_count"] = kept
+        report["row_check"] = check_table_rows(
+            unit,
+            kept,
+            answered_empty=answered_empty,
+            ledger=ledger,
+            raw_count=len(raw_records),
+            invalid_rows=invalid_here,
+            identity_missing=identity_missing_here,
+            duplicates=deduped_here,
+            conflicts=conflicts_here,
+            covered_rows=len(covered),
+        )
+        if report["row_check"]["warned"]:
+            stats.row_warnings += 1
+        stats.invalid_rows += invalid_here
+        stats.identity_missing += identity_missing_here
+        stats.row_conflicts += conflicts_here
+        if answered_empty:
+            stats.empty_paths.append(unit.evidence_path)
+            printed = report["row_check"]["table_data_rows"]
+            if printed is not None and printed >= SUSPICIOUS_EMPTY_ROWS:
+                # The model's verdict stands -- the ledger is not allowed to
+                # contradict it -- but a table this large answering with
+                # nothing is worth a line in the log.
+                stats.suspicious_empty += 1
+                LOG.warning(
+                    "Empty answer for %s, which prints %d rows; taken as "
+                    "'nothing measurable here' -- worth a look if its numbers "
+                    "matter",
+                    unit.evidence_path,
+                    printed,
+                )
         reports.append(report)
+        if journal is not None:
+            journal.table(unit.evidence_path, kept_rows, report, answered_empty)
+
+        loss = table_unit_loss(unit, report, dropped_here)
+        if loss is not None:
+            stats.lost.append(loss)
 
         if not group_rows:
             stats.empty_tables += 1
@@ -3083,14 +3691,28 @@ def extract_experiments(
                 )
 
     if units and stats.failed_tables == len(units):
-        raise APIUnavailableError(
-            f"all {len(units)} table call(s) failed, the model API is "
-            f"unusable -- aborting (last error: {last_table_error})"
+        if resume is None:
+            raise APIUnavailableError(
+                f"all {len(units)} table call(s) failed, the model API is "
+                f"unusable -- aborting (last error: {last_table_error})"
+            )
+        # A resume is topping up rows that already exist, so a stage-wide
+        # failure cannot leave an empty paper behind: it just has nothing to
+        # add.  Recorded rather than aborted, because the record is what stops
+        # the same failure being paid for again -- and because a resume with
+        # one unit left is the common case, where "every call failed" is one
+        # call.  `run_pipeline` still reports it as an unusable API through the
+        # exit code, once the report is safely written.
+        LOG.error(
+            "Every table call failed (%d); the failure is recorded and the "
+            "existing rows are left alone",
+            len(units),
         )
 
     LOG.info(
         "Experiments: %d rows from %d tables "
-        "(%d empty, %d failed, %d dropped, %d duplicates, "
+        "(%d empty, %d failed, %d dropped, %d duplicates, %d invalid, "
+        "%d identity-missing, %d conflicts, "
         "%d rows filled, %d intrinsic metrics restored, %d skipped on resume, "
         "%d row-count warning(s))",
         len(rows),
@@ -3099,12 +3721,15 @@ def extract_experiments(
         stats.failed_tables,
         stats.dropped,
         stats.deduped,
+        stats.invalid_rows,
+        stats.identity_missing,
+        stats.row_conflicts,
         stats.filled_rows,
         stats.inherited_metric_rows,
         stats.skipped_resume,
         stats.row_warnings,
     )
-    return rows, reports
+    return rows, reports, stats
 
 
 def chunk_text_blocks(
@@ -3154,11 +3779,62 @@ def match_element(
     return None
 
 
+def text_rows_for_block(
+    block: TextBlock,
+    element: dict[str, Any],
+    chunk_types: list[str],
+    stats: TextStats,
+    seen_claims: set[str],
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Fan one answered block out into its claim rows and its chunk row."""
+    echoed = as_str(element.get("content"))
+    if echoed and " ".join(echoed.split()) != " ".join(block.content.split()):
+        stats.content_mismatches += 1
+        LOG.debug(
+            "Model rewrote the text of %s; the original is stored",
+            block.evidence_path,
+        )
+
+    chunk_row: dict[str, Any] | None = None
+    if chunk_types:
+        chunk_row = {
+            "sec_title": block.sec_title,
+            "content": block.content,
+            "evidence_path": block.evidence_path,
+            "chunk_types": chunk_types,
+        }
+    else:
+        stats.unlabeled_blocks += 1
+        LOG.warning(
+            "No usable chunk_types for %s; the chunk is dropped",
+            block.evidence_path,
+        )
+        stats.lost.append(
+            unit_loss(
+                "text",
+                block.evidence_path,
+                "unlabeled",
+                "the model returned no usable chunk_types for it",
+            )
+        )
+
+    claim_rows: list[dict[str, Any]] = []
+    for claim in claim_from_value(_first_present(element, ("claim",)), block, stats):
+        key = claim_key(claim)
+        if key in seen_claims:
+            stats.duplicate_claims += 1
+            continue
+        seen_claims.add(key)
+        claim_rows.append(claim)
+    return claim_rows, chunk_row
+
+
 def extract_text_layer(
     client: LLMClient,
     tree: dict[str, Any],
     args: argparse.Namespace,
     resume: ResumeState | None = None,
+    journal: Journal | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], TextStats]:
     """Label and claim-extract every prose block, then build the insert rows.
 
@@ -3197,16 +3873,24 @@ def extract_text_layer(
     total_blocks = len(blocks)
     total_equations = len(equations)
     if resume is not None:
-        blocks = [block for block in blocks if block.evidence_path not in resume.text_paths]
-        stats.skipped_resume = total_blocks - len(blocks)
+        exhausted = resume.exhausted_paths
+        missing = [block for block in blocks if block.evidence_path not in resume.text_paths]
+        # A block the model has already failed on twice is left alone: the
+        # third read would return the same answer for the same price.  It stays
+        # in the report, and the log names it.
+        blocks = [block for block in missing if block.evidence_path not in exhausted]
+        stats.exhausted = len(missing) - len(blocks)
+        stats.skipped_resume = total_blocks - len(missing)
+        # Equations are exempt from the ceiling: copying one costs no call and
+        # cannot fail, so there is nothing to protect against.
         equations = [
             block for block in equations if block.evidence_path not in resume.text_paths
         ]
         stats.equations_skipped_resume = total_equations - len(equations)
         LOG.info(
-            "Resume: %d of %d text block(s) and %d of %d equation(s) already in "
-            "the database; %d text block(s) left to label and %d equation(s) "
-            "left to copy",
+            "Resume: %d of %d text block(s) and %d of %d equation(s) already "
+            "stored (database or journal); %d text block(s) left to label and "
+            "%d equation(s) left to copy",
             stats.skipped_resume,
             total_blocks,
             stats.equations_skipped_resume,
@@ -3214,15 +3898,24 @@ def extract_text_layer(
             len(blocks),
             len(equations),
         )
+        if stats.exhausted:
+            LOG.warning(
+                "%d text block(s) have already been read %d times and are not "
+                "retried; --replace re-extracts the whole paper if they are "
+                "still needed",
+                stats.exhausted,
+                MAX_UNIT_ATTEMPTS,
+            )
 
     stats.blocks = len(blocks)
     LOG.info(
-        "Text blocks: %d to process (%d preamble, %d boilerplate, "
+        "Text blocks: %d to process (%d preamble, %d boilerplate, %d caption, "
         "%d too-short and %d already-stored block(s) skipped); %d equation(s) "
         "to copy in Python (%d already stored, no model call)",
         len(blocks),
         stats.skipped_preamble,
         stats.skipped_boilerplate,
+        stats.skipped_caption,
         stats.skipped_short,
         stats.skipped_resume,
         len(equations),
@@ -3238,6 +3931,12 @@ def extract_text_layer(
     # is recognised as an existing word rather than added a second time.
     vocab = load_chunk_vocabulary(args.vocab)
     vocab_save_failed = False
+
+    claims_to_insert: list[dict[str, Any]] = []
+    text_chunks_to_insert: list[dict[str, Any]] = [
+        equation_chunk(block) for block in equations
+    ]
+    seen_claims: set[str] = set()
 
     parsed: dict[int, dict[str, Any]] = {}
     labels: dict[int, list[str]] = {}
@@ -3265,6 +3964,15 @@ def extract_text_layer(
             stats.failed_batches += 1
             last_batch_error = exc
             failed_blocks.update(range(batch_start, batch_start + len(batch)))
+            for block in batch:
+                stats.lost.append(
+                    unit_loss(
+                        "text",
+                        block.evidence_path,
+                        "batch_failed",
+                        "the batch holding it failed after every retry",
+                    )
+                )
             LOG.error(
                 "Batch %d/%d failed after every retry; dropping its %d block(s): %s",
                 position,
@@ -3310,6 +4018,36 @@ def extract_text_layer(
             )
         LOG.info("    -> %d element(s) matched", len(used))
 
+        # Fan the batch out immediately: the journal is only useful if the row
+        # is final before the next call starts.
+        for local_index, block in enumerate(batch):
+            index = batch_start + local_index
+            element = parsed.get(index)
+            if element is None:
+                stats.unanswered_blocks += 1
+                LOG.warning(
+                    "No answer for %s; the block is dropped rather than stored "
+                    "with a placeholder label",
+                    block.evidence_path,
+                )
+                stats.lost.append(
+                    unit_loss(
+                        "text",
+                        block.evidence_path,
+                        "unanswered",
+                        "the model answered about other blocks in the batch only",
+                    )
+                )
+                continue
+            claim_rows, chunk_row = text_rows_for_block(
+                block, element, labels.get(index) or [], stats, seen_claims
+            )
+            claims_to_insert.extend(claim_rows)
+            if chunk_row is not None:
+                text_chunks_to_insert.append(chunk_row)
+            if journal is not None and (claim_rows or chunk_row is not None):
+                journal.text(block.evidence_path, claim_rows, chunk_row)
+
         # Persisted after every batch: a run that dies halfway keeps the labels
         # it has already learned instead of coining them again next time.
         if vocab.dirty and not vocab_save_failed:
@@ -3329,62 +4067,22 @@ def extract_text_layer(
 
     stats.blocks_lost_to_failed_batches = len(failed_blocks)
     if stats.batches and stats.failed_batches == stats.batches:
-        raise APIUnavailableError(
-            f"all {stats.batches} text batch(es) failed, the model API is "
-            f"unusable -- aborting (last error: {last_batch_error})"
+        if resume is None:
+            raise APIUnavailableError(
+                f"all {stats.batches} text batch(es) failed, the model API is "
+                f"unusable -- aborting (last error: {last_batch_error})"
+            )
+        # Same reasoning as the table stage: a resume adds to rows that are
+        # already there, so a stage-wide failure leaves a record instead of
+        # abandoning the run.  The exit code still says the API looked dead.
+        LOG.error(
+            "Every text batch failed (%d); the failures are recorded and the "
+            "existing rows are left alone",
+            stats.batches,
         )
 
-    # --- fan out into the two insert lists ------------------------------- #
-    claims_to_insert: list[dict[str, Any]] = []
-    text_chunks_to_insert: list[dict[str, Any]] = [
-        equation_chunk(block) for block in equations
-    ]
-    seen_claims: set[str] = set()
-
-    for index, block in enumerate(blocks):
-        if index in failed_blocks:
-            continue
-        element = parsed.get(index)
-        if element is None:
-            stats.unanswered_blocks += 1
-            LOG.warning(
-                "No answer for %s; the block is dropped rather than stored "
-                "with a placeholder label",
-                block.evidence_path,
-            )
-            continue
-
-        echoed = as_str(element.get("content"))
-        if echoed and " ".join(echoed.split()) != " ".join(block.content.split()):
-            stats.content_mismatches += 1
-            LOG.debug("Model rewrote the text of %s; the original is stored",
-                      block.evidence_path)
-
-        chunk_types = labels.get(index) or []
-        if chunk_types:
-            text_chunks_to_insert.append(
-                {
-                    "sec_title": block.sec_title,
-                    "content": block.content,
-                    "evidence_path": block.evidence_path,
-                    "chunk_types": chunk_types,
-                }
-            )
-        else:
-            stats.unlabeled_blocks += 1
-            LOG.warning(
-                "No usable chunk_types for %s; the chunk is dropped",
-                block.evidence_path,
-            )
-
-        for claim in claim_from_value(_first_present(element, ("claim",)), block, stats):
-            key = claim_key(claim)
-            if key in seen_claims:
-                stats.duplicate_claims += 1
-                continue
-            seen_claims.add(key)
-            claims_to_insert.append(claim)
-
+    # Every block was fanned out as its batch returned; nothing is left to
+    # build here.
     stats.claims = len(claims_to_insert)
     LOG.info(
         "Text layer: %d chunk(s) and %d claim(s) kept "
@@ -3569,8 +4267,8 @@ def embed_rows(
 
 PAPER_INSERT_SQL = """
     INSERT INTO papers (
-        title, authors, abstract, domain, method_tags, content_tree, status
-    ) VALUES (%s, %s, %s, %s, %s, %s, %s)
+        user_id, title, authors, abstract, domain, method_tags, content_tree, status
+    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
     RETURNING id
 """
 
@@ -3675,8 +4373,25 @@ def preflight_schema(conn: PgConnection) -> None:
             "first:\n" + CLAIM_TYPE_MIGRATION_SQL
         )
 
+    # The run has to be able to record what it failed to extract; without the
+    # column the import would go through and quietly keep the old behaviour.
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT 1 FROM information_schema.columns"
+            " WHERE table_schema = current_schema()"
+            "   AND table_name = 'papers' AND column_name = 'extraction_report'"
+        )
+        if cur.fetchone() is None:
+            raise RuntimeError(
+                "papers.extraction_report is missing, so an incomplete import "
+                "could not be told from a complete one.  Add it first:\n"
+                + EXTRACTION_REPORT_MIGRATION_SQL
+            )
 
-def load_resume_state(conn: PgConnection, titles: Sequence[str]) -> ResumeState:
+
+def load_resume_state(
+    conn: PgConnection, titles: Sequence[str], user_id: int = 1
+) -> ResumeState:
     """Read back what the database already holds for a paper, by title.
 
     `titles` is tried as a whole: the title the model returns and the one in
@@ -3688,6 +4403,11 @@ def load_resume_state(conn: PgConnection, titles: Sequence[str]) -> ResumeState:
     text_chunks; `#>> '{}'` reads the JSON string back as the text it was
     written from.  Returns an empty state when the paper is not there yet,
     which is exactly the behaviour of a first run.
+
+    The paper's own `extraction_report` is read too.  The rows say what got in;
+    the report says what the last run failed to get in, and the gap between the
+    two is the tables that are stored only in part -- invisible to any query
+    over `experiments`, and readable only here.
     """
     wanted = [title for title in titles if title]
     if not wanted:
@@ -3695,9 +4415,31 @@ def load_resume_state(conn: PgConnection, titles: Sequence[str]) -> ResumeState:
 
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT id FROM papers WHERE title = ANY(%s) ORDER BY id", (wanted,)
+            "SELECT id FROM papers WHERE title = ANY(%s) AND user_id = %s ORDER BY id",
+            (wanted, user_id),
         )
         paper_ids = [row[0] for row in cur.fetchall()]
+        matched_title: str | None = None
+        if not paper_ids:
+            # The model re-cases and re-punctuates the title it reads, so the
+            # spelling this run produced may not be the one on the row -- and
+            # neither may be the content tree's.  Matching on the normalised
+            # form is what keeps such a paper from being read as new: without
+            # it the run would treat every unit as missing, extract the whole
+            # paper again and insert a second paper row beside the first.
+            for candidate in wanted:
+                cur.execute(NORMALISED_TITLE_SQL, (candidate, user_id))
+                found = cur.fetchall()
+                if found:
+                    paper_ids = [row[0] for row in found]
+                    matched_title = found[0][1]
+                    LOG.warning(
+                        "Resume: %r matches the stored title %r once case and "
+                        "punctuation are ignored; treating them as one paper",
+                        candidate,
+                        matched_title,
+                    )
+                    break
         if not paper_ids:
             LOG.info("Resume: no paper titled %r in the database yet", wanted[0])
             return ResumeState([], set(), set())
@@ -3722,6 +4464,35 @@ def load_resume_state(conn: PgConnection, titles: Sequence[str]) -> ResumeState:
         )
         experiment_paths = {row[0] for row in cur.fetchall() if row[0]}
 
+        # The last run's verdict, if there is one.  It is read for one reason
+        # only: to find the tables that are half-stored, which no query over
+        # the rows can distinguish from complete ones.
+        cur.execute(
+            "SELECT extraction_report FROM papers"
+            " WHERE id = ANY(%s) AND extraction_report IS NOT NULL",
+            (paper_ids,),
+        )
+        previous_lost: list[dict[str, Any]] = []
+        previous_empty: list[str] = []
+        for (report,) in cur.fetchall():
+            if not isinstance(report, dict):
+                continue
+            lost = report.get("lost")
+            if isinstance(lost, list):
+                previous_lost.extend(entry for entry in lost if isinstance(entry, dict))
+            read_empty = report.get("tables_read_empty")
+            if isinstance(read_empty, list):
+                previous_empty.extend(str(path) for path in read_empty if path)
+        partial = sum(
+            1 for entry in previous_lost if entry.get("reason") in PARTIAL_TABLE_REASONS
+        )
+        if partial:
+            LOG.info(
+                "Resume: the last run recorded %d table(s) stored incompletely;"
+                " they are read again and their rows replaced",
+                partial,
+            )
+
     LOG.info(
         "Resume: paper id(s) %s already hold %d text evidence path(s) and "
         "%d experiment evidence path(s)",
@@ -3729,7 +4500,9 @@ def load_resume_state(conn: PgConnection, titles: Sequence[str]) -> ResumeState:
         len(text_paths),
         len(experiment_paths),
     )
-    return ResumeState(paper_ids, text_paths, experiment_paths)
+    return ResumeState(
+        paper_ids, text_paths, experiment_paths, previous_lost, previous_empty, matched_title
+    )
 
 
 def store_paper(
@@ -3739,6 +4512,8 @@ def store_paper(
     replace: bool,
     status: str,
     reuse_existing: bool = False,
+    match_title: str | None = None,
+    user_id: int = 1,
 ) -> int:
     """Insert the paper and return its id.  Caller owns the transaction.
 
@@ -3746,12 +4521,36 @@ def store_paper(
     returned: the run is topping it up, so its children must stay and the new
     rows must land under the same paper_id.  Without it an existing paper is
     an error, unless `replace` says to delete it first.
+
+    `match_title` is the stored spelling the caller already resolved this paper
+    to, when the model's spelling of it differs.  Using it for the lookup and
+    for --replace's delete is what makes the run top up the row that exists
+    instead of inserting a second one beside it.
     """
     with conn.cursor() as cur:
+        title = match_title or paper_info["title"]
         cur.execute(
-            "SELECT id FROM papers WHERE title = %s ORDER BY id", (paper_info["title"],)
+            "SELECT id FROM papers WHERE title = %s AND user_id = %s ORDER BY id",
+            (title, user_id),
         )
         existing = [row[0] for row in cur.fetchall()]
+        if not existing and match_title is None:
+            # Same re-casing as in `load_resume_state`: the model's title for
+            # this paper may not be the one on the row.  Without this, a plain
+            # import would insert a near-duplicate paper and split its rows
+            # across the two, and --replace would delete nothing and do the
+            # same.
+            cur.execute(NORMALISED_TITLE_SQL, (title, user_id))
+            found = cur.fetchall()
+            if found:
+                existing = [row[0] for row in found]
+                title = found[0][1]
+                LOG.warning(
+                    "Title %r matches %r once case and punctuation are ignored;"
+                    " treating them as one paper",
+                    paper_info["title"],
+                    title,
+                )
 
         if existing and not replace:
             if not reuse_existing:
@@ -3766,12 +4565,17 @@ def store_paper(
             return existing[0]
         if existing:
             # ON DELETE CASCADE removes the old experiments, claims and chunks.
-            cur.execute("DELETE FROM papers WHERE title = %s", (paper_info["title"],))
+            # Deleted by the matched spelling: that is the row that exists.
+            cur.execute(
+                "DELETE FROM papers WHERE title = %s AND user_id = %s",
+                (title, user_id),
+            )
             LOG.info("Replaced existing paper id(s): %s", existing)
 
         cur.execute(
             PAPER_INSERT_SQL,
             (
+                user_id,
                 paper_info["title"],
                 as_jsonb(paper_info.get("authors")),
                 paper_info.get("abstract"),
@@ -3869,9 +4673,16 @@ def validate_rows(
 ) -> None:
     """Fail fast on shape problems before the transaction opens.
 
-    Mirrors the checks save_to_db.py runs on its JSON input, extended to the
-    text_chunks rows this pipeline builds.  A malformed row must be caught here
-    rather than halfway through an insert that would have to be rolled back.
+    Checks, in order: `paper_info` is an object with a non-empty title (a
+    differing title on the tree is only warned about); `experiments[i].value`
+    is numeric or None; `claims[i]` carries a non-empty `content`, a
+    `claim_type` drawn from CLAIM_TYPES and a non-empty `evidence_path`;
+    `text_chunks[i]` carries a non-empty `content`, a non-empty `evidence_path`
+    and a non-empty `chunk_types` array; and every row's `embedding` is either
+    None or a `dimension`-d vector.
+
+    A malformed row must be caught here rather than halfway through an insert
+    that would have to be rolled back.
     """
     if not isinstance(paper_info, dict) or not paper_info.get("title"):
         raise ValueError("paper_info must be an object with a non-empty 'title'")
@@ -3930,6 +4741,457 @@ def _validate_vector(vector: Any, dimension: int, label: str) -> None:
         raise ValueError(f"{label}.embedding is not {dimension}-d: {got}")
 
 
+EXTRACTION_REPORT_MIGRATION_SQL = """
+ALTER TABLE papers ADD COLUMN IF NOT EXISTS extraction_report JSONB;
+""".strip()
+
+REPORT_VERSION = 1
+
+
+def effective_status(status: str, report: dict[str, Any] | None) -> str:
+    """`partial` once any prepared unit failed to reach the database.
+
+    A run can commit every row it managed to extract and still be incomplete:
+    a table whose call failed, a text batch that never answered.  The rows that
+    did land are worth keeping, so the import is not rolled back -- but the
+    paper may not claim to be finished, or the gap is invisible to every reader
+    downstream.
+    """
+    if report is not None and report.get("lost_total"):
+        return "partial"
+    return status
+
+
+def build_extraction_report(
+    *,
+    mode: str,
+    units_attempted: int,
+    text_units: int,
+    equations: int,
+    stats: Stats,
+    text_stats: TextStats,
+    table_reports: Sequence[dict[str, Any]],
+    notes_extra: dict[str, Any] | None = None,
+    carried: Sequence[dict[str, Any]] = (),
+    previous_lost: Sequence[dict[str, Any]] = (),
+    count_attempt: bool = True,
+) -> dict[str, Any]:
+    """What this run prepared, what got in, and what did not make it.
+
+    Written to `papers.extraction_report` so the gap survives the process: the
+    log line that names a dropped table is gone the moment the console scrolls,
+    and a paper missing a third of its blocks otherwise looks exactly like a
+    finished one.
+
+    Only problems are listed -- a paper with 200 clean blocks stores nothing
+    per block.  `notes` keeps the counts that are not losses but do change how
+    much the stored rows can be trusted.
+
+    `carried` is the previous report's losses for units this run never looked
+    at; they are still true, so they are kept (see `carry_forward_lost`).
+    `previous_lost` is the whole previous list, read for one thing: how many
+    times each unit has already been read, which is what puts a ceiling on
+    retries.  `count_attempt` is False for an audit, which reads rows rather
+    than running the stage and must not spend a unit's budget for a read it
+    never made.
+    """
+    fresh = [*stats.lost, *text_stats.lost]
+    stamp_attempts(fresh, previous_lost, counted=count_attempt)
+    lost = merge_lost(fresh, carried)
+    unverified = sum(
+        1
+        for report in table_reports
+        if (report.get("row_check") or {}).get("reason") == "row count not recognised"
+    )
+    return {
+        "version": REPORT_VERSION,
+        "run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "mode": mode,
+        "units": {
+            "tables": units_attempted,
+            "text": text_units,
+            "equations": equations,
+        },
+        "lost_total": len(lost),
+        "lost": lost,
+        # Not losses: tables the model read and reported nothing measurable in.
+        # Kept so a later audit -- which has no model call to reach the same
+        # verdict -- does not report them as gaps the run already dismissed.
+        "tables_read_empty": sorted(stats.empty_paths),
+        "notes": {
+            "tables_empty": stats.empty_tables,
+            "tables_empty_suspicious": stats.suspicious_empty,
+            "tables_unverified": unverified,
+            "tables_reread": stats.reread,
+            "units_exhausted": stats.exhausted + text_stats.exhausted,
+            "text_content_rewritten": text_stats.content_mismatches,
+            "rows_dropped": stats.dropped,
+            "rows_deduped": stats.deduped,
+            "carried_from_previous_run": len(lost) - len(fresh),
+            **(notes_extra or {}),
+        },
+        "repair": (
+            "the missing units are the ones absent from the data tables: re-run "
+            "this tree with --resume to retry exactly them"
+        ),
+    }
+
+
+def stamp_attempts(
+    fresh: Sequence[dict[str, Any]],
+    previous_lost: Sequence[dict[str, Any]],
+    *,
+    counted: bool,
+) -> None:
+    """Record how many times each unit has now been prepared, in place.
+
+    The count is what stops a unit the model cannot answer from being re-read
+    forever: `ResumeState.exhausted_paths` reads it back and skips anything at
+    the ceiling.  Only a run that asked the model spends a read -- an audit
+    reads rows, and its entries start at zero so the repairs they trigger get
+    the full budget.  A unit with no prior entry and a real read is on its
+    first; one the previous report named is on its next.
+    """
+    prior = {
+        (entry.get("kind"), str(entry.get("evidence_path"))): int(entry.get("attempts") or 0)
+        for entry in previous_lost
+    }
+    for entry in fresh:
+        key = (entry.get("kind"), str(entry.get("evidence_path")))
+        seen = prior.get(key, 0)
+        entry["attempts"] = seen + 1 if counted else seen
+
+
+def merge_lost(
+    fresh: Sequence[dict[str, Any]], carried: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """This run's losses plus the inherited ones, one entry per unit.
+
+    A run can only speak for the units it looked at; everything else in the old
+    report is still the paper's state.  Where both name the same unit the fresh
+    verdict wins, because it was reached by reading the unit rather than by
+    inheriting a note about it.
+    """
+    seen = {
+        (entry.get("kind"), str(entry.get("evidence_path"))) for entry in fresh
+    }
+    return [
+        *fresh,
+        *(
+            entry
+            for entry in carried
+            if (entry.get("kind"), str(entry.get("evidence_path"))) not in seen
+        ),
+    ]
+
+
+def carry_forward_lost(
+    previous_lost: Sequence[dict[str, Any]], attempted: set[tuple[str, str]]
+) -> list[dict[str, Any]]:
+    """The old report's losses for units this run never looked at.
+
+    A run re-reads the units the database is missing, plus the tables the last
+    report called incomplete -- nothing else.  For everything else the old
+    entry is still the best knowledge there is, and dropping it would let a
+    paper that is missing rows report itself as complete: exactly the failure
+    the report exists to prevent.
+    """
+    return [
+        entry
+        for entry in previous_lost
+        if (entry.get("kind"), str(entry.get("evidence_path"))) not in attempted
+    ]
+
+
+def attempted_units(
+    table_reports: Sequence[dict[str, Any]],
+    chunks: Sequence[dict[str, Any]],
+    text_stats: TextStats | None,
+) -> set[tuple[str, str]]:
+    """The units this run looked at, keyed the way the report lists them.
+
+    Tables come from the per-table reports, which include the ones whose call
+    failed.  Text and equations come from what the stage prepared: the rows it
+    produced plus the blocks it recorded as lost.
+    """
+    attempted = {
+        ("table", str(report["evidence_path"]))
+        for report in table_reports
+        if report.get("evidence_path")
+    }
+    if text_stats is not None:
+        attempted |= {("text", str(row["evidence_path"])) for row in chunks}
+        attempted |= {
+            ("text", str(entry["evidence_path"])) for entry in text_stats.lost
+        }
+    return attempted
+
+
+def store_extraction_report(
+    conn: PgConnection, paper_id: int, status: str, report: dict[str, Any]
+) -> None:
+    """Record the run's verdict on the paper row.  Caller owns the transaction.
+
+    The paper's status and its report are written in the same transaction as
+    the rows they describe, so a paper can never be committed as `done` with a
+    report that says otherwise.  This is the only UPDATE in the pipeline: every
+    other write path inserts, and a resume run reaches this one without
+    inserting a paper row.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE papers SET status = %s, extraction_report = %s,"
+            " updated_at = NOW() WHERE id = %s",
+            (status, as_jsonb(report), paper_id),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError(
+                f"extraction report for paper_id={paper_id} touched "
+                f"{cur.rowcount} row(s); the paper row is gone"
+            )
+
+
+def log_extraction_report(report: dict[str, Any]) -> None:
+    """Print the verdict the paper row now carries.
+
+    The same information is in `papers.extraction_report`, but a log line is
+    what someone watching the run sees, and the run is the only moment when
+    re-running it is the obvious next step.
+    """
+    lost = report.get("lost") or []
+    if not lost:
+        LOG.info("Extraction complete: nothing prepared was dropped")
+        return
+    LOG.warning(
+        "INCOMPLETE: %d unit(s) were prepared and did not make it into the "
+        "database.  The paper is marked 'partial' and the list is in "
+        "papers.extraction_report:",
+        len(lost),
+    )
+    for entry in lost:
+        detail = f" -- {entry['detail']}" if entry.get("detail") else ""
+        LOG.warning(
+            "  %-5s %-12s %s%s",
+            entry["kind"],
+            entry["reason"],
+            entry["evidence_path"],
+            detail,
+        )
+    LOG.warning(
+        "Re-run this content tree with --resume to retry exactly these units: "
+        "it re-attempts whatever the data tables do not hold and leaves the "
+        "stored rows alone."
+    )
+
+
+# Titles come from the model, which re-cases and re-punctuates what it read, so
+# the same paper can come back spelled two ways.  This is the comparison that
+# treats those as one paper; it matches the normalisation in `main.py` and in
+# `check_completeness.py`, and the CJK range keeps Chinese titles intact.
+NORMALISED_TITLE_SQL = (
+    "SELECT id, title FROM papers"
+    " WHERE regexp_replace(lower(title), '[^0-9a-z一-鿿]+', '', 'g')"
+    "     = regexp_replace(lower(%s), '[^0-9a-z一-鿿]+', '', 'g')"
+    "   AND user_id = %s"
+    " ORDER BY id"
+)
+
+
+def find_papers_by_title(
+    conn: PgConnection, title: str, user_id: int = 1
+) -> list[int]:
+    """Paper ids for this title, falling back to a case/punctuation-blind match.
+
+    The stored title is the model's version of what it read, so it can differ
+    from the content tree's in case, spacing and punctuation: the tree says
+    "CONTRASTIVE LEARNING WITH HARD NEGATIVE SAMPLES" and `papers` holds
+    "Contrastive Learning with Hard Negative Samples".  An audit has no model
+    call to ask for the other spelling, and an exact-match-only lookup fails on
+    exactly the papers an audit is for.
+
+    An exact match wins outright; the normalised comparison is only consulted
+    when nothing matches exactly, and the caller decides what to do with the
+    list it gets back.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT id FROM papers WHERE title = %s AND user_id = %s ORDER BY id",
+            (title, user_id),
+        )
+        exact = [row[0] for row in cur.fetchall()]
+        if exact:
+            return exact
+        cur.execute(NORMALISED_TITLE_SQL, (title, user_id))
+        return [row[0] for row in cur.fetchall()]
+
+
+def audit_extraction(
+    conn: PgConnection, tree: dict[str, Any], args: argparse.Namespace
+) -> int:
+    """Record what the database is missing for an already-imported paper.
+
+    For a paper imported before the report existed, the stored rows are the
+    only evidence of what got in, and they cannot say whether an absent unit
+    was lost or never had anything to store.  This rebuilds the unit list the
+    import would have prepared, subtracts what the data tables already hold,
+    and writes the difference as the paper's report -- so an old paper ends up
+    with the status a fresh import would have given it, at no API cost.
+
+    Prose blocks and equations always produce a row, so any that are absent
+    were lost, whatever the reason.  A table is different: no rows is also the
+    right outcome for a sample dump or a theory table, so each absent table
+    goes through `check_table_rows` -- the same test a live run applies -- and
+    only one that warns is counted.  A table whose rows cannot be counted is
+    neither: it goes under `tables_unknown`, because guessing would be worse
+    than saying "not known".
+    """
+    title = tree.get("title") or ""
+    ids = find_papers_by_title(conn, title, args.user_id)
+    if not ids:
+        LOG.error(
+            "No paper row matches %r, so there is nothing to audit; import it "
+            "first (--write-db)",
+            title,
+        )
+        return 1
+    if len(ids) > 1:
+        LOG.warning(
+            "%d papers share this title (ids %s); the report is written to the "
+            "first, and the rows of all of them count as present",
+            len(ids),
+            ids,
+        )
+    # Resolved to the stored spelling before the state is loaded, because that
+    # is the key the row was written under.
+    with conn.cursor() as cur:
+        cur.execute("SELECT title FROM papers WHERE id = %s", (ids[0],))
+        stored = cur.fetchone()
+    resume = load_resume_state(
+        conn, [stored[0] if stored else title], args.user_id
+    )
+    if resume.paper_id is None:
+        LOG.error("papers.id=%s disappeared while auditing", ids[0])
+        return 1
+
+    text_stats = TextStats()
+    table_units = build_table_units(tree)
+    text_blocks = build_text_blocks(
+        tree, args.min_chars, args.include_preamble, text_stats
+    )
+    equations = build_equation_blocks(tree, args.include_preamble, text_stats)
+
+    lost: list[dict[str, Any]] = []
+    for block in [*text_blocks, *equations]:
+        if block.evidence_path not in resume.text_paths:
+            lost.append(
+                unit_loss(
+                    "text",
+                    block.evidence_path,
+                    "not_in_db",
+                    "no claim or text_chunk row for this block",
+                )
+            )
+
+    empty_tables = 0
+    unknown_tables = 0
+    read_empty = set(resume.previous_empty)
+    for unit in table_units:
+        if unit.evidence_path in resume.experiment_paths:
+            continue
+        if unit.evidence_path in read_empty:
+            # A run that reached the model already asked about this table and
+            # was told there is nothing measurable in it.  Counting rows can
+            # only disagree with that verdict, never correct it.
+            empty_tables += 1
+            continue
+        check = check_table_rows(unit, 0)
+        if check["warned"]:
+            lost.append(
+                unit_loss(
+                    "table",
+                    unit.evidence_path,
+                    "not_in_db",
+                    f"the table prints {check['table_data_rows']} data row(s), "
+                    "none stored",
+                )
+            )
+        elif check.get("reason"):
+            empty_tables += 1
+        else:
+            unknown_tables += 1
+
+    stats = Stats(empty_tables=empty_tables, lost=lost)
+    # The audit judges a unit from the rows it finds: absent means lost.  Which
+    # has one blind spot -- a unit that *has* rows cannot be judged at all, so
+    # a table the last run stored only in part passes for complete here.  Those
+    # entries are inherited from the old report instead of being dropped in
+    # silence, which is what would otherwise happen to the only record of them.
+    carried = [
+        entry
+        for entry in resume.previous_lost
+        if str(entry.get("evidence_path"))
+        in (resume.text_paths | resume.experiment_paths)
+    ]
+    report = build_extraction_report(
+        mode="audit",
+        units_attempted=len(table_units),
+        text_units=len(text_blocks),
+        equations=len(equations),
+        stats=stats,
+        text_stats=text_stats,
+        table_reports=[],
+        notes_extra={"audited": True, "tables_unknown": unknown_tables},
+        carried=carried,
+        previous_lost=resume.previous_lost,
+        count_attempt=False,
+    )
+    # An audit reads rows, it does not run the stages, so these have no value
+    # to report -- null says unknown, where 0 would claim they were measured.
+    for key in ("rows_dropped", "rows_deduped", "text_content_rewritten"):
+        report["notes"][key] = None
+
+    paper_id = resume.paper_id
+    status = effective_status(args.status, report)
+    store_extraction_report(conn, paper_id, status, report)
+    conn.commit()
+    LOG.info(
+        "Audit of paper_id=%d: %d unit(s) missing from the database, status=%s "
+        "(%d table(s) empty by nature, %d table(s) unverifiable, "
+        "%d inherited from the previous report)",
+        paper_id,
+        report["lost_total"],
+        status,
+        empty_tables,
+        unknown_tables,
+        len(carried),
+    )
+    log_extraction_report(report)
+    return 0
+
+
+def run_audit(tree: dict[str, Any], args: argparse.Namespace) -> int:
+    """`--audit-db` on its own path, not a flag on the import.
+
+    An audit needs a database and nothing else: no API key, no dashscope, no
+    model.  Routing it through `run_pipeline` would make it depend on all
+    three, for a run that never calls anything.
+    """
+    if psycopg2 is None:
+        LOG.error("The 'psycopg2' package is required for --audit-db")
+        return 2
+    conn = None
+    try:
+        conn = connect_db(args.dsn, args)
+        preflight_schema(conn)
+        return audit_extraction(conn, tree, args)
+    except Exception as exc:
+        LOG.error("Cannot audit: %s", exc)
+        return 1
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def write_to_db(
     conn: PgConnection,
     paper_info: dict[str, Any],
@@ -3941,6 +5203,8 @@ def write_to_db(
     status: str,
     dimension: int,
     resume: ResumeState | None = None,
+    report: dict[str, Any] | None = None,
+    user_id: int = 1,
 ) -> tuple[int, int, int, int]:
     """Insert the paper and all of its rows in one transaction.
 
@@ -3950,20 +5214,82 @@ def write_to_db(
     With `resume` nothing is deleted: an existing paper row is reused and the
     rows handed in are appended to it.  The caller has already dropped the
     work items the database covers, so those rows are the missing ones.
+
+    `report` is the run's own verdict on what it could not extract; it is
+    written alongside the rows so the paper's status cannot disagree with them.
     """
+    paper_info = strip_nul(paper_info)
+    tree = strip_nul(tree)
+    experiments = [strip_nul(row) for row in experiments]
+    claims = [strip_nul(row) for row in claims]
+    chunks = [strip_nul(row) for row in chunks]
+    if report is not None:
+        report = strip_nul(report)
     validate_rows(paper_info, tree, experiments, claims, chunks, dimension)
     try:
         paper_id = store_paper(
-            conn, paper_info, tree, replace, status, reuse_existing=resume is not None
+            conn,
+            paper_info,
+            tree,
+            replace,
+            status,
+            reuse_existing=resume is not None,
+            match_title=resume.matched_title if resume is not None else None,
+            user_id=user_id,
         )
+        if resume is not None:
+            replace_partial_rows(conn, paper_id, resume.partial_paths, experiments)
         n_experiments, n_claims, n_chunks = store_rows(
             conn, paper_id, experiments, claims, chunks, dimension
         )
+        if report is not None:
+            store_extraction_report(
+                conn, paper_id, effective_status(status, report), report
+            )
         conn.commit()
     except Exception:
         conn.rollback()
         raise
     return paper_id, n_experiments, n_claims, n_chunks
+
+
+def replace_partial_rows(
+    conn: PgConnection,
+    paper_id: int,
+    partial_paths: set[str],
+    experiments: Sequence[dict[str, Any]],
+) -> int:
+    """Drop the stale rows of a table that is being read again.
+
+    A table the last report called incomplete carries rows that are known to be
+    missing some of their siblings.  This run reads the table again, and its
+    records hold the same evidence path as the old ones, so inserting them
+    beside those would leave the table looking twice as complete while still
+    being wrong.  The old rows go first, in the same transaction as the new
+    ones, so the two can never both be visible.
+
+    Only tables the new read actually produced records for are touched: a read
+    that came back empty leaves what is stored alone, because dropping the
+    partial rows as well would be worse than keeping them.
+    Returns how many rows were removed.
+    """
+    fresh = {row["evidence_path"] for row in experiments}
+    replace = sorted(fresh & partial_paths)
+    if not replace:
+        return 0
+    with conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM experiments WHERE paper_id = %s"
+            " AND evidence_path #>> '{}' = ANY(%s)",
+            (paper_id, replace),
+        )
+        removed = cur.rowcount
+    LOG.info(
+        "Re-read %d incomplete table(s); replaced %d stored row(s)",
+        len(replace),
+        removed,
+    )
+    return removed
 
 
 # --------------------------------------------------------------------------- #
@@ -3976,6 +5302,219 @@ def write_json(path: Path, value: Any) -> None:
         json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
         encoding="utf-8",
     )
+
+
+def strip_nul(value: Any) -> Any:
+    """Remove NUL characters from a nested structure.
+
+    MinerU occasionally emits ``\\x00`` (here, before an email address) and
+    PostgreSQL's JSONB cannot store it: the whole import would roll back at the
+    paper insert.  The tree and every row go through this before the write.
+    """
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, list):
+        return [strip_nul(item) for item in value]
+    if isinstance(value, dict):
+        return {strip_nul(key): strip_nul(item) for key, item in value.items()}
+    return value
+
+
+# --------------------------------------------------------------------------- #
+# Incremental journal
+# --------------------------------------------------------------------------- #
+
+JOURNAL_NAME = "journal.jsonl"
+
+
+@dataclass
+class JournalState:
+    """What an existing journal already holds, keyed for resume and import."""
+
+    paper_info: dict[str, Any] | None = None
+    tables: dict[str, dict[str, Any]] = field(default_factory=dict)
+    texts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    report: dict[str, Any] | None = None
+
+    def text_rows(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        claims: list[dict[str, Any]] = []
+        chunks: list[dict[str, Any]] = []
+        for record in self.texts.values():
+            claims.extend(record.get("claims") or [])
+            chunk = record.get("chunk")
+            if isinstance(chunk, dict):
+                chunks.append(chunk)
+        return claims, chunks
+
+
+class Journal:
+    """Append-only JSONL log of every prepared unit.
+
+    A run keeps its rows in memory until the final transaction, so a process
+    that dies mid-way leaves nothing behind.  This log is written after every
+    table and every text batch, flushed and fsynced, and can be replayed by
+    `--import-journal` or skipped by `--resume`.
+    """
+
+    def __init__(self, path: Path, resume: bool = False) -> None:
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = path.open("a" if resume else "w", encoding="utf-8")
+
+    def _append(self, record: dict[str, Any]) -> None:
+        self._fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        self._fh.flush()
+        os.fsync(self._fh.fileno())
+
+    def paper(self, paper_info: dict[str, Any]) -> None:
+        self._append({"kind": "paper", "paper_info": paper_info})
+
+    def table(
+        self,
+        evidence_path: str,
+        rows: Sequence[dict[str, Any]],
+        report: dict[str, Any],
+        empty: bool,
+    ) -> None:
+        self._append(
+            {
+                "kind": "table",
+                "evidence_path": evidence_path,
+                "rows": list(rows),
+                "report": report,
+                "empty": empty,
+            }
+        )
+
+    def text(
+        self,
+        evidence_path: str,
+        claims: Sequence[dict[str, Any]],
+        chunk: dict[str, Any] | None,
+    ) -> None:
+        self._append(
+            {
+                "kind": "text",
+                "evidence_path": evidence_path,
+                "claims": list(claims),
+                "chunk": chunk,
+            }
+        )
+
+    def report(self, report: dict[str, Any]) -> None:
+        self._append({"kind": "report", "report": report})
+
+    def close(self) -> None:
+        try:
+            self._fh.close()
+        except OSError:
+            pass
+
+
+def load_journal(path: Path) -> JournalState | None:
+    """Read a journal, ignoring a torn last line from a killed process."""
+    if not path.is_file():
+        return None
+    state = JournalState()
+    with path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            kind = record.get("kind")
+            if kind == "paper":
+                paper = record.get("paper_info")
+                if isinstance(paper, dict):
+                    state.paper_info = paper
+            elif kind == "table":
+                path_key = str(record.get("evidence_path") or "")
+                if path_key:
+                    state.tables[path_key] = record
+            elif kind == "text":
+                path_key = str(record.get("evidence_path") or "")
+                if path_key:
+                    state.texts[path_key] = record
+            elif kind == "report":
+                report = record.get("report")
+                if isinstance(report, dict):
+                    state.report = report
+    return state
+
+
+def journal_resume_state(state: JournalState | None) -> ResumeState | None:
+    """A ResumeState that says every journaled unit is already done."""
+    if state is None:
+        return None
+    return ResumeState(
+        paper_ids=[],
+        text_paths=set(state.texts),
+        experiment_paths=set(state.tables),
+        previous_lost=[],
+        previous_empty=[
+            path for path, record in state.tables.items() if record.get("empty")
+        ],
+        matched_title=None,
+    )
+
+
+def merge_resume_states(
+    db_state: ResumeState | None, journal_state: ResumeState | None
+) -> ResumeState | None:
+    """Union the database's completed paths with the journal's."""
+    if db_state is None:
+        return journal_state
+    if journal_state is None:
+        return db_state
+    return ResumeState(
+        paper_ids=db_state.paper_ids,
+        text_paths=db_state.text_paths | journal_state.text_paths,
+        experiment_paths=db_state.experiment_paths | journal_state.experiment_paths,
+        previous_lost=db_state.previous_lost,
+        previous_empty=db_state.previous_empty + journal_state.previous_empty,
+        matched_title=db_state.matched_title,
+    )
+
+
+def dedupe_experiments(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[Any, ...]] = set()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        key = experiment_key(row)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(row)
+    return out
+
+
+def dedupe_claims(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[Any, ...]] = set()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        key = claim_key(row)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(row)
+    return out
+
+
+def dedupe_chunks(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        path = str(row.get("evidence_path") or "")
+        if path in seen:
+            continue
+        seen.add(path)
+        out.append(row)
+    return out
 
 
 def abbreviate_vectors(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -4092,7 +5631,9 @@ def find_content_trees(root: Path) -> list[Path]:
     ]
 
 
-def load_known_titles(conn: PgConnection, titles: Sequence[str]) -> set[str]:
+def load_known_titles(
+    conn: PgConnection, titles: Sequence[str], user_id: int = 1
+) -> set[str]:
     """The subset of `titles` the papers table already accounts for.
 
     Both keys are checked, because they can differ: `papers.title` holds what
@@ -4109,12 +5650,13 @@ def load_known_titles(conn: PgConnection, titles: Sequence[str]) -> set[str]:
     with conn.cursor() as cur:
         cur.execute(
             """
-            SELECT title FROM papers WHERE title = ANY(%s)
+            SELECT title FROM papers
+            WHERE title = ANY(%s) AND user_id = %s
             UNION
             SELECT content_tree ->> 'title' FROM papers
-            WHERE content_tree ->> 'title' = ANY(%s)
+            WHERE content_tree ->> 'title' = ANY(%s) AND user_id = %s
             """,
-            (wanted, wanted),
+            (wanted, user_id, wanted, user_id),
         )
         return {row[0] for row in cur.fetchall() if row[0]}
 
@@ -4165,7 +5707,9 @@ def run_scan(args: argparse.Namespace) -> int:
             try:
                 preflight_schema(conn)
                 known = load_known_titles(
-                    conn, [tree.get("title") for _, tree in loaded]
+                    conn,
+                    [tree.get("title") for _, tree in loaded],
+                    args.user_id,
                 )
             finally:
                 conn.close()
@@ -4198,9 +5742,9 @@ def run_scan(args: argparse.Namespace) -> int:
         # paper_info.json into it; in a scan each paper gets its own
         # subdirectory, named after the parsed/<paper> folder it came from, so
         # the papers do not overwrite one another.
-        paper_args = args
+        paper_args = argparse.Namespace(**vars(args))
+        paper_args.journal_stem = path.parent.name
         if args.out_dir is not None:
-            paper_args = argparse.Namespace(**vars(args))
             paper_args.out_dir = args.out_dir / path.parent.name
 
         try:
@@ -4262,6 +5806,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="optional directory for the prepared JSON files (default: none; "
              "the result is only printed)",
+    )
+    parser.add_argument(
+        "--journal-dir",
+        type=Path,
+        default=None,
+        help="directory for the incremental journal; every prepared table and "
+             "text batch is appended to <dir>/journal.jsonl (default: "
+             "runs/<paper>/ beside this script)",
+    )
+    parser.add_argument(
+        "--no-journal",
+        action="store_true",
+        help="do not write the incremental journal",
+    )
+    parser.add_argument(
+        "--import-journal",
+        type=Path,
+        default=None,
+        help="skip extraction and import the rows already in this journal file "
+             "(the content tree is still required; implies --write-db)",
     )
     parser.add_argument(
         "--stages",
@@ -4416,6 +5980,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dbname", default=os.getenv("PGDATABASE", "qgent_db"),
                         help="database name, used only when --dsn is empty")
     parser.add_argument(
+        "--user-id",
+        type=int,
+        default=1,
+        help="papers.user_id owner for this import (default: 1, the "
+             "bootstrap owner); the web worker passes the task's user",
+    )
+    parser.add_argument(
         "--replace",
         action="store_true",
         help="with --write-db: delete an existing paper with the same title "
@@ -4425,13 +5996,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--resume",
         action="store_true",
         help="top up an existing paper instead of redoing it: skip every table "
-             "and text block the database already holds, keep the paper row and "
-             "insert only the missing rows (needs the database; --replace wins)",
+             "and text block the database or the incremental journal already "
+             "holds, keep the paper row and insert only the missing rows.  "
+             "Tables the last report called incomplete are read again and their "
+             "rows replaced, so a paper that stored half a table can be "
+             "repaired (needs the database; --replace wins)",
     )
     parser.add_argument(
         "--status",
         default="done",
         help="papers.status value for the imported paper (default: done)",
+    )
+    parser.add_argument(
+        "--audit-db",
+        action="store_true",
+        help="for a paper that is already imported: rebuild the unit list, "
+             "subtract what the data tables hold, and record the difference in "
+             "papers.extraction_report (status becomes partial when there is "
+             "any).  Makes no model call and needs no API key -- the zero-cost "
+             "counterpart of an import, for rows stored before the report "
+             "existed.  Pass the same --min-chars/--include-preamble the "
+             "import used, or the unit list differs from the one it prepared",
     )
     parser.add_argument(
         "--keep-duplicates",
@@ -4471,9 +6056,7 @@ def dry_run(tree: dict[str, Any], args: argparse.Namespace) -> None:
         preview = " ".join(unit.table.split())[:100]
         print(
             f"  {unit.sec_title!r} block {unit.block_index}: "
-            f"{len(unit.table)} chars, caption={'yes' if unit.caption else 'no'}, "
-            f"prev={'yes' if unit.preceding else 'no'}, "
-            f"next={'yes' if unit.following else 'no'}"
+            f"{len(unit.table)} chars, caption_candidates={len(unit.captions)}"
         )
         print(f"      {preview}...")
     print()
@@ -4484,6 +6067,7 @@ def dry_run(tree: dict[str, Any], args: argparse.Namespace) -> None:
     print(
         f"  skipped: {stats.skipped_preamble} preamble, "
         f"{stats.skipped_boilerplate} boilerplate, "
+        f"{stats.skipped_caption} caption, "
         f"{stats.skipped_short} shorter than {args.min_chars} chars"
     )
     for number, batch in enumerate(batches, start=1):
@@ -4541,12 +6125,29 @@ def validate_args(args: argparse.Namespace) -> str | None:
         return "--max-chars, --text-max-chars and --embed-max-chars must be positive"
     if args.min_chars < 0:
         return "--min-chars must not be negative"
-    if args.write_db and "paper" not in args.stages:
+    if args.write_db and "paper" not in args.stages and not args.resume:
         return "--write-db needs the paper stage: the paper row provides the " \
-               "paper_id its children are keyed by"
+               "paper_id its children are keyed by.  Only --resume can leave " \
+               "it out, because then the row is already there to look up"
     if args.resume and args.dry_run:
         return "--resume cannot be combined with --dry-run: a dry run opens " \
                "no database connection, so there is nothing to resume from"
+    if args.audit_db and (args.dry_run or args.resume or args.replace or args.scan):
+        return "--audit-db writes the extraction report and nothing else: it " \
+               "runs no stage and touches no row, so combining it with " \
+               "--dry-run/--resume/--replace/--scan would silently ignore " \
+               "the other flag"
+    if args.no_journal and args.journal_dir is not None:
+        return "--no-journal and --journal-dir are mutually exclusive"
+    if args.import_journal is not None:
+        if args.scan:
+            return "--import-journal processes one journal; --scan is not supported"
+        if args.dry_run:
+            return "--import-journal writes the rows it reads; --dry-run would " \
+                   "make the import do nothing"
+        if args.journal_dir is not None:
+            return "--import-journal names the file to read; --journal-dir has " \
+                   "no effect on it"
     return None
 
 
@@ -4581,6 +6182,206 @@ def main(argv: list[str] | None = None) -> int:
     return run_pipeline(tree, args)
 
 
+def journal_path_for(args: argparse.Namespace) -> Path | None:
+    """Where this run appends its journal, or None when it is disabled."""
+    if args.no_journal:
+        return None
+    if args.journal_dir is not None:
+        return args.journal_dir / JOURNAL_NAME
+    stem = getattr(args, "journal_stem", None)
+    if not stem and args.input is not None:
+        stem = args.input.parent.name
+    return Path(__file__).with_name("runs") / (stem or "paper") / JOURNAL_NAME
+
+
+def import_journal_rows(tree: dict[str, Any], args: argparse.Namespace) -> int:
+    """Import a journal without calling the chat model.
+
+    The journal holds the final rows of every completed table and text batch.
+    Embeddings are not journalled, so they are recomputed here; the expensive
+    chat calls are not repeated.  A journal without a final report marks the
+    paper `partial`, because the run that wrote it did not reach its own
+    completeness check.
+    """
+    assert args.import_journal is not None
+    state = load_journal(args.import_journal)
+    if state is None or state.paper_info is None:
+        LOG.error(
+            "Journal %s has no paper metadata; the paper stage never "
+            "completed, so there is nothing to key the rows to",
+            args.import_journal,
+        )
+        return 2
+
+    experiments = dedupe_experiments(
+        [
+            row
+            for record in state.tables.values()
+            for row in (record.get("rows") or [])
+        ]
+    )
+    state.paper_info = strip_nul(state.paper_info)
+    experiments = [strip_nul(row) for row in experiments]
+    claims, chunks = state.text_rows()
+    claims = dedupe_claims([strip_nul(row) for row in claims])
+    # Equations are copied out in Python, not journalled: rebuild them from
+    # the tree so an import carries the same chunks a normal run would.
+    equation_chunks = [
+        equation_chunk(block)
+        for block in build_equation_blocks(
+            tree, args.include_preamble, TextStats()
+        )
+    ]
+    chunks = dedupe_chunks([strip_nul(row) for row in equation_chunks + chunks])
+    reports = [
+        record["report"]
+        for record in state.tables.values()
+        if isinstance(record.get("report"), dict)
+    ]
+    LOG.info(
+        "Journal %s: %d table(s), %d experiment row(s), %d claim(s), %d chunk(s)",
+        args.import_journal,
+        len(state.tables),
+        len(experiments),
+        len(claims),
+        len(chunks),
+    )
+
+    if psycopg2 is None or np is None:
+        LOG.error("psycopg2 and numpy are required for --import-journal")
+        return 2
+    embed_api_key = (
+        os.getenv("EMBEDDING_API_KEY")
+        or os.getenv("DASHSCOPE_API_KEY")
+        or os.getenv("LLM_API_KEY")
+    )
+    conn: PgConnection | None = None
+    try:
+        conn = connect_db(args.dsn, args)
+        preflight_schema(conn)
+    except Exception as exc:
+        LOG.error("Cannot use the database: %s", exc)
+        if conn is not None:
+            conn.close()
+        return 1
+
+    try:
+        if args.no_embed:
+            for row in list(claims) + list(chunks):
+                row["embedding"] = None
+            LOG.info("Embedding skipped (--no-embed)")
+        else:
+            LOG.info("=== embedding ===")
+            embed_rows(
+                claims,
+                chunks,
+                args.embedding_model,
+                embed_api_key,
+                args.embed_batch_size,
+                args.embed_max_chars,
+                args.dimension,
+            )
+        resume = None
+        if args.resume and not args.replace:
+            resume = load_resume_state(
+                conn,
+                [state.paper_info["title"], tree.get("title")],
+                args.user_id,
+            )
+        report = state.report or {
+            "version": REPORT_VERSION,
+            "run_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "mode": "journal-import",
+            "units": {
+                "tables": len(state.tables),
+                "text": len(state.texts),
+                "equations": 0,
+            },
+            "lost_total": 0,
+            "lost": [],
+            "notes": {"journal_import": True},
+            "repair": "imported from a journal; re-run the extraction if rows "
+                      "are missing",
+        }
+        status = args.status if state.report is not None else "partial"
+        paper_id, n_experiments, n_claims, n_chunks = write_to_db(
+            conn,
+            state.paper_info,
+            tree,
+            experiments,
+            claims,
+            chunks,
+            args.replace,
+            status,
+            args.dimension,
+            resume,
+            report,
+            user_id=args.user_id,
+        )
+    except Exception as exc:
+        LOG.error("Import rolled back, nothing was written: %s", exc)
+        return 1
+    finally:
+        conn.close()
+
+    LOG.info(
+        "Committed: paper_id=%d, %d experiment(s), %d claim(s), %d text chunk(s)",
+        paper_id,
+        n_experiments,
+        n_claims,
+        n_chunks,
+    )
+    return 0
+
+
+_LLM_HOOKS: dict[tuple[str, int], tuple] = {}
+
+
+def _llm_hooks(args: argparse.Namespace):
+    """Global budget + per-user usage ledger for a write run.
+
+    Cached per process: a --scan imports many trees, and each one must share
+    the same pool instead of opening a new one. The process exits when the
+    batch is done, so the pool does not need an explicit close here.
+    """
+    if not getattr(args, "write_db", False):
+        return None, None
+    key = (str(args.dsn), int(getattr(args, "user_id", 1)))
+    if key in _LLM_HOOKS:
+        return _LLM_HOOKS[key]
+    try:
+        from qgent.config import get_settings
+        from qgent.db import Database
+        from qgent.llm import LLMLimiter, UsageLedger, check_daily_quota
+
+        settings = get_settings()
+        db = Database(args.dsn, 1, 2)
+        limiter = LLMLimiter(db, settings.llm_requests_per_minute)
+        ledger = UsageLedger(
+            db,
+            key[1],
+            "extract",
+            settings.llm_input_cost_per_million,
+            settings.llm_output_cost_per_million,
+        )
+
+        def before() -> None:
+            limiter.acquire()
+            check_daily_quota(
+                db, key[1], settings.max_daily_tokens_per_user
+            )
+
+        def usage(value: Any) -> None:
+            ledger.record(args.model, value)
+
+        hooks = (before, usage)
+    except Exception as exc:
+        LOG.warning("LLM budget/ledger disabled: %s", exc)
+        hooks = (None, None)
+    _LLM_HOOKS[key] = hooks
+    return hooks
+
+
 def run_pipeline(tree: dict[str, Any], args: argparse.Namespace) -> int:
     """Extract one content tree and, with --write-db, import it.
 
@@ -4593,6 +6394,12 @@ def run_pipeline(tree: dict[str, Any], args: argparse.Namespace) -> int:
     if args.dry_run:
         dry_run(tree, args)
         return 0
+
+    if args.audit_db:
+        return run_audit(tree, args)
+
+    if args.import_journal is not None:
+        return import_journal_rows(tree, args)
 
     # dashscope now backs both the chat calls and the embedding calls, so it
     # is required for every run that reaches the model.
@@ -4668,6 +6475,7 @@ def run_pipeline(tree: dict[str, Any], args: argparse.Namespace) -> int:
             return 1
         LOG.info("Database ready: %s", args.dsn or f"{args.user}@{args.host}/{args.dbname}")
 
+    before_request, on_usage = _llm_hooks(args)
     client = LLMClient(
         base_url=args.base_url,
         api_key=llm_api_key,
@@ -4676,6 +6484,8 @@ def run_pipeline(tree: dict[str, Any], args: argparse.Namespace) -> int:
         max_retries=args.max_retries,
         max_tokens=args.max_tokens,
         enable_thinking=args.enable_thinking,
+        before_request=before_request,
+        on_usage=on_usage,
     )
     LOG.info("Using model %s at %s", args.model, args.base_url)
 
@@ -4685,24 +6495,72 @@ def run_pipeline(tree: dict[str, Any], args: argparse.Namespace) -> int:
     claims: list[dict[str, Any]] = []
     chunks: list[dict[str, Any]] = []
     stats: TextStats | None = None
+    table_stats: Stats | None = None
 
     stage_list = list(args.stages)
+
+    journal_path = journal_path_for(args)
+    journal_state: JournalState | None = None
+    journal: Journal | None = None
+    if journal_path is not None:
+        if args.resume and not args.replace and journal_path.is_file():
+            journal_state = load_journal(journal_path)
+        journal = Journal(journal_path, resume=journal_state is not None)
+        LOG.info(
+            "Journal: %s (%s)",
+            journal_path,
+            "resuming" if journal_state is not None else "new",
+        )
 
     # The existing rows are keyed by the paper title, which the model only
     # names during the paper stage.  When that stage is not part of this run
     # the content tree's title is the only key available, and is enough: the
     # stored title comes from the same tree.
     resume: ResumeState | None = None
+    db_resume_state: ResumeState | None = None
     if resume_enabled and "paper" not in stage_list:
         assert conn is not None
-        resume = load_resume_state(conn, [tree.get("title")])
+        db_resume_state = load_resume_state(
+            conn, [tree.get("title")], args.user_id
+        )
+        resume = merge_resume_states(
+            db_resume_state, journal_resume_state(journal_state)
+        )
+        if journal_state is not None and journal_state.paper_info is not None:
+            paper_info = journal_state.paper_info
+            LOG.info(
+                "Paper metadata reused from journal: title=%r",
+                paper_info.get("title"),
+            )
 
     for stage_number, stage in enumerate(stage_list, start=1):
         LOG.info("=== [%d/%d] %s ===", stage_number, len(stage_list), stage)
 
         try:
             if stage == "paper":
-                paper_info = extract_metadata(client, tree)
+                if journal_state is not None and journal_state.paper_info is not None:
+                    paper_info = journal_state.paper_info
+                    LOG.info(
+                        "Paper metadata reused from journal: title=%r",
+                        paper_info.get("title"),
+                    )
+                else:
+                    try:
+                        paper_info = extract_metadata(client, tree)
+                    except LLMError as exc:
+                        # This stage is a single call, so an escaped LLMError
+                        # means every call it made failed -- the same event the
+                        # other two stages report as APIUnavailableError.  It is
+                        # also fatal in a way theirs are not: the paper row is
+                        # what keys every child row, so without it nothing can
+                        # be written at all.  Raised rather than logged, so the
+                        # handling below (nothing written, exit 3) is the one
+                        # place that decides.
+                        raise APIUnavailableError(
+                            f"the paper stage returned no metadata: {exc}"
+                        ) from exc
+                    if journal is not None:
+                        journal.paper(paper_info)
                 LOG.info(
                     "Paper: title=%r, domain=%s, %d author(s), %d tag(s)",
                     paper_info["title"],
@@ -4712,30 +6570,24 @@ def run_pipeline(tree: dict[str, Any], args: argparse.Namespace) -> int:
                 )
                 if resume_enabled:
                     assert conn is not None
-                    resume = load_resume_state(
-                        conn, [paper_info["title"], tree.get("title")]
+                    db_resume_state = load_resume_state(
+                        conn,
+                        [paper_info["title"], tree.get("title")],
+                        args.user_id,
+                    )
+                    resume = merge_resume_states(
+                        db_resume_state, journal_resume_state(journal_state)
                     )
 
             elif stage == "experiments":
-                experiments, reports = extract_experiments(client, tree, args, resume)
+                experiments, reports, table_stats = extract_experiments(
+                    client, tree, args, resume, journal
+                )
 
             elif stage == "text":
-                claims, chunks, stats = extract_text_layer(client, tree, args, resume)
-                if not args.no_embed:
-                    LOG.info("=== embedding ===")
-                    embed_rows(
-                        claims,
-                        chunks,
-                        args.embedding_model,
-                        embed_api_key,
-                        args.embed_batch_size,
-                        args.embed_max_chars,
-                        args.dimension,
-                    )
-                else:
-                    for row in list(claims) + list(chunks):
-                        row["embedding"] = None
-                    LOG.info("Embedding skipped (--no-embed)")
+                claims, chunks, stats = extract_text_layer(
+                    client, tree, args, resume, journal
+                )
         except APIUnavailableError as exc:
             LOG.error(
                 "FATAL: the model API is unusable, so the %s stage produced "
@@ -4745,7 +6597,81 @@ def run_pipeline(tree: dict[str, Any], args: argparse.Namespace) -> int:
             )
             if conn is not None:
                 conn.close()
+            if journal is not None:
+                journal.close()
             return 3
+
+    # A resume replays the units the journal recorded before the previous run
+    # died.  New rows win on a conflict (the unit was re-read); the journal
+    # supplies the rows for every unit this run deliberately skipped.
+    if journal_state is not None:
+        # Rows the database already holds stay there; replaying them would
+        # insert the same claim/chunk/experiment a second time.  Only the
+        # journal-only units (the ones the database does not have) are added.
+        db_experiment_paths = (
+            db_resume_state.experiment_paths
+            if db_resume_state is not None
+            else set()
+        )
+        db_text_paths = (
+            db_resume_state.text_paths if db_resume_state is not None else set()
+        )
+        prior_experiments = [
+            row
+            for path, record in journal_state.tables.items()
+            if path not in db_experiment_paths
+            for row in (record.get("rows") or [])
+        ]
+        prior_claims: list[dict[str, Any]] = []
+        prior_chunks: list[dict[str, Any]] = []
+        for path, record in journal_state.texts.items():
+            if path in db_text_paths:
+                continue
+            prior_claims.extend(record.get("claims") or [])
+            chunk = record.get("chunk")
+            if isinstance(chunk, dict):
+                prior_chunks.append(chunk)
+        experiments = dedupe_experiments(experiments + prior_experiments)
+        claims = dedupe_claims(claims + prior_claims)
+        chunks = dedupe_chunks(chunks + prior_chunks)
+        seen_reports: set[str] = set()
+        merged_reports: list[dict[str, Any]] = []
+        prior_reports = [
+            record["report"]
+            for path, record in journal_state.tables.items()
+            if path not in db_experiment_paths
+            if isinstance(record.get("report"), dict)
+        ]
+        for report_row in reports + prior_reports:
+            path = str(report_row.get("evidence_path") or "")
+            if path in seen_reports:
+                continue
+            seen_reports.add(path)
+            merged_reports.append(report_row)
+        reports = merged_reports
+        LOG.info(
+            "Journal replay: %d prior experiment row(s), %d prior claim(s), "
+            "%d prior chunk(s)",
+            len(prior_experiments),
+            len(prior_claims),
+            len(prior_chunks),
+        )
+
+    if args.no_embed:
+        for row in list(claims) + list(chunks):
+            row["embedding"] = None
+        LOG.info("Embedding skipped (--no-embed)")
+    else:
+        LOG.info("=== embedding ===")
+        embed_rows(
+            claims,
+            chunks,
+            args.embedding_model,
+            embed_api_key,
+            args.embed_batch_size,
+            args.embed_max_chars,
+            args.dimension,
+        )
 
     if args.out_dir is not None:
         args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -4801,6 +6727,8 @@ def run_pipeline(tree: dict[str, Any], args: argparse.Namespace) -> int:
     if not args.write_db:
         if conn is not None:
             conn.close()
+        if journal is not None:
+            journal.close()
         LOG.info(
             "Done. Nothing was written to the database: review the rows above "
             "(or in %s) before importing them.%s",
@@ -4814,14 +6742,53 @@ def run_pipeline(tree: dict[str, Any], args: argparse.Namespace) -> int:
     # The text stage supplies claims and chunks; without it there are none to
     # write, and the paper is imported with experiments only.
     if paper_info is None:
-        LOG.error("--write-db needs the paper stage to produce paper_info")
-        conn.close()
-        return 2
+        # --resume without the paper stage: the row is already in the database,
+        # so the only thing the write path needed from that stage was the
+        # title -- and that is what the resume lookup just found, at no cost.
+        # Topping up a paper is exactly the case where paying for a metadata
+        # call to be told a title the database already holds is waste.
+        if resume is None or resume.paper_id is None:
+            LOG.error(
+                "--write-db needs the paper stage to produce paper_info, or "
+                "--resume against a paper that is already in the database"
+            )
+            conn.close()
+            return 2
+        paper_info = {
+            "title": resume.matched_title or tree.get("title") or "",
+            "authors": [],
+            "abstract": None,
+            "domain": None,
+            "method_tags": [],
+        }
+        LOG.info("Resuming without the paper stage; paper_info comes from %r", paper_info["title"])
     if args.no_embed:
         LOG.warning(
             "--no-embed: claims and text chunks will be inserted with "
             "embedding=NULL"
         )
+
+    # Assembled from the stages' own counters and per-table reports, not from a
+    # second pass over the data: the stages already know what they lost, and a
+    # separate audit could only disagree with them.  Losses this run never got
+    # to look at are inherited from the old report, so a resume run cannot
+    # quietly downgrade a paper it did not finish checking.
+    report = build_extraction_report(
+        mode="resume" if resume is not None else "import",
+        units_attempted=len(reports),
+        text_units=stats.blocks if stats is not None else 0,
+        equations=stats.equations if stats is not None else 0,
+        stats=table_stats or Stats(),
+        text_stats=stats or TextStats(),
+        table_reports=reports,
+        carried=carry_forward_lost(
+            resume.previous_lost if resume is not None else (),
+            attempted_units(reports, chunks, stats),
+        ),
+        previous_lost=resume.previous_lost if resume is not None else (),
+    )
+    if journal is not None:
+        journal.report(report)
 
     try:
         paper_id, n_experiments, n_claims, n_chunks = write_to_db(
@@ -4835,12 +6802,16 @@ def run_pipeline(tree: dict[str, Any], args: argparse.Namespace) -> int:
             args.status,
             args.dimension,
             resume,
+            report,
+            user_id=args.user_id,
         )
     except Exception as exc:
         LOG.error("Import rolled back, nothing was written: %s", exc)
         return 1
     finally:
         conn.close()
+        if journal is not None:
+            journal.close()
 
     LOG.info(
         "Committed: paper_id=%d, %d experiment(s), %d claim(s), %d text chunk(s)",
@@ -4849,6 +6820,23 @@ def run_pipeline(tree: dict[str, Any], args: argparse.Namespace) -> int:
         n_claims,
         n_chunks,
     )
+    log_extraction_report(report)
+    # A resume whose every call failed is not the same event as a first import
+    # whose every call failed: the rows that were already there are untouched,
+    # and the report now says what did not get in.  The exit code still tells a
+    # caller the API looked unusable, which is what it would want to know.
+    if reports and all(entry.get("error") for entry in reports):
+        LOG.error(
+            "Every table call failed on this run; the failures are recorded "
+            "and the paper's other rows are unchanged"
+        )
+        return 3
+    if stats is not None and stats.batches and stats.failed_batches == stats.batches:
+        LOG.error(
+            "Every text batch failed on this run; the failures are recorded "
+            "and the paper's other rows are unchanged"
+        )
+        return 3
     return 0
 
 

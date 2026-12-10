@@ -11,6 +11,16 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 
+# --- Backups ---
+backups/
+
+# --- Frontend ---
+web/node_modules/
+web/dist/
+web/.vite/
+web/test-results/
+web/playwright-report/
+
 # --- Local database (Postgres data directory) ---
 pgdata/
 
@@ -32,3 +42,9 @@ pdfs/
 Thumbs.db
 .idea/
 .vscode/
+
+# incremental extraction journals
+runs/
+
+# local server logs
+*.log

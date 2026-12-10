@@ -1,0 +1,66 @@
+name: backend
+
+on:
+  push:
+    paths:
+      - 'qgent/**'
+      - 'tests/**'
+      - 'main.py'
+      - 'requirements*.txt'
+      - 'pyproject.toml'
+      - '.github/workflows/backend.yml'
+  pull_request:
+    paths:
+      - 'qgent/**'
+      - 'tests/**'
+      - 'main.py'
+      - 'requirements*.txt'
+      - 'pyproject.toml'
+      - '.github/workflows/backend.yml'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: qgent
+          POSTGRES_PASSWORD: qgent
+          POSTGRES_DB: qgent_db
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U qgent -d qgent_db"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://qgent:qgent@localhost:5432/qgent_db
+      QGENt_TEST_DSN: postgresql://qgent:qgent@localhost:5432/qgent_db
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements-ci.txt
+
+      # MinerU, pypdf and the vector tooling are deliberately absent: the
+      # service layer does not import them, and they add gigabytes.
+      - run: pip install -r requirements-ci.txt
+
+      - run: ruff check qgent tests main.py
+
+      # Includes tests/test_tenant_api.py, which creates a scratch schema,
+      # exercises login + cross-user 404s, and drops the schema again.
+      - run: pytest -q
+
+      # The SQL guard has its own scenario suite and needs neither a database
+      # nor an API key.
+      - run: python test_sql_guard.py
+
+      # test_pipeline_e2e.py needs a checked-in fixture tree and is run
+      # locally; the unit + tenant suites above are the CI gate.

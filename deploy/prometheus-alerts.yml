@@ -1,0 +1,62 @@
+groups:
+  - name: qgent
+    rules:
+      - alert: QgentHttp5xxRate
+        expr: |
+          sum(rate(qgent_http_requests_total{status=~"5.."}[5m]))
+          /
+          sum(rate(qgent_http_requests_total[5m])) > 0.01
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Qgent 5xx rate above 1% for 10m"
+
+      - alert: QgentHttp429Rate
+        expr: |
+          sum(rate(qgent_http_requests_total{status="429"}[5m]))
+          /
+          sum(rate(qgent_http_requests_total[5m])) > 0.10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Qgent is rejecting more than 10% of requests with 429"
+
+      - alert: QgentQueueDepth
+        expr: qgent_tasks_queue_depth > 20
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Ingest queue depth above 20 for 15m"
+
+      - alert: QgentDailyLLMTokens
+        expr: sum(increase(qgent_llm_tokens_total[24h])) > 50000000
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Qgent used more than 50M model tokens in 24h"
+
+      - alert: QgentDailyLLMCost
+        # Only meaningful once LLM_INPUT_COST_PER_MILLION /
+        # LLM_OUTPUT_COST_PER_MILLION are set; otherwise this stays 0.
+        expr: sum(increase(qgent_llm_cost_total[24h])) > 10
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Estimated Qgent model cost above 10 (currency unit of the configured prices) in 24h"
+
+      - alert: QgentDown
+        expr: up{job="qgent"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Qgent scrape target is down"
+
+# Per-user usage is in llm_calls / GET /api/usage. A per-user Prometheus
+# alert would need a user_id label (high cardinality) or a SQL exporter; for
+# a small deployment, query the DB daily and alert on sum(total_tokens).

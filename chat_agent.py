@@ -87,10 +87,12 @@ import time
 from datetime import date, datetime, time as datetime_time
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, NamedTuple, Sequence
+from typing import Any, Callable, NamedTuple, Sequence
 from uuid import UUID
 
-try:
+from qgent.retry import delay_for, retry_after_seconds
+
+try:#优雅导库
     import dashscope
     import psycopg2
     import psycopg2.extras
@@ -318,7 +320,7 @@ def configure_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
-
+ 
 
 # --------------------------------------------------------------------------- #
 # SQL guard: paper_id injection and read-only enforcement
@@ -326,6 +328,7 @@ def configure_stdio() -> None:
 
 # Every keyword that turns a statement into something other than a read.
 # Scanned on the masked text, so a quoted word never matches.
+#任何可能写数据、改结构、改权限、改配置、甚至改事务状态的命令都被封杀
 FORBIDDEN_KEYWORDS = (
     "insert", "update", "delete", "drop", "alter", "create", "grant",
     "revoke", "truncate", "copy", "vacuum", "analyze", "reindex", "cluster",
@@ -336,9 +339,9 @@ FORBIDDEN_KEYWORDS = (
     "tablesample", "lateral",
 )
 FORBIDDEN_RE = re.compile(
-    r"\b(?:" + "|".join(FORBIDDEN_KEYWORDS) + r")\b", re.IGNORECASE
+    r"\b(?:" + "|".join(FORBIDDEN_KEYWORDS) + r")\b", re.IGNORECASE #(?:...)表示非捕获组，可以省去内存分配，\b表示单词边界，|表示或，re.IGNORECASE表示忽略大小写
 )
-STATEMENT_START_RE = re.compile(r"^\s*(select|with)\b", re.IGNORECASE)
+STATEMENT_START_RE = re.compile(r"^\s*(select|with)\b", re.IGNORECASE) #^是匹配最开头，可以若干个空白开头，\b表示select，with的单词边界，\s*表示可以有若干个空白字符，$表示匹配到字符串结尾，re.IGNORECASE表示忽略大小写
 
 def _table_ref_re(tables: Sequence[str]) -> re.Pattern[str]:
     """A regex matching a FROM/JOIN reference to one of `tables`.
@@ -354,6 +357,16 @@ def _table_ref_re(tables: Sequence[str]) -> re.Pattern[str]:
         r"(?:\s+(?:as\s+)?(?P<alias>[A-Za-z_][A-Za-z0-9_$]*))?",
         re.IGNORECASE,
     )
+#能精准定位SQL查询中指定表名的出现位置（FROM/JOIN/逗号分隔处），并提取其可能的别名
+r'''
+正则部分	作用
+(?:\b(?:from\|join)\s+\|(?<=[A-Za-z0-9_)\"])\s*,\s*)	匹配 FROM/JOIN 后面，或者逗号分隔的表列表
+(?:only\s+)?	可选地匹配 PostgreSQL 的 ONLY 关键字,only只查当前表，不查继承表
+(?:[A-Za-z_][A-Za-z0-9_$]*\s*\.\s*)?	可选地匹配 schema. 前缀
+(?P<table> + \|.join(tables) + )\b	匹配你指定的表名之一，必须是完整单词，并贴上table标签
+(?:\s+(?:as\s+)?(?P<alias>[A-Za-z_][A-Za-z0-9_$]*))?	可选地捕获别名（AS 可选）
+'''
+
 
 
 # Single mode splices a predicate into every scope that reads one of these;
@@ -378,23 +391,32 @@ CLAUSE_RE = re.compile(
     r"for\s+(?:update|share|no\s+key\s+update|key\s+share))\b",
     re.IGNORECASE,
 )
-TRAILING_SEMICOLON_RE = re.compile(r";\s*$")
+TRAILING_SEMICOLON_RE = re.compile(r";\s*$")#编译一个正则表达式，匹配：一个分号，后面跟着零个或多个空白字符，然后是字符串结尾。
 
 
 class SQLGuardError(ValueError):
     """The statement cannot be scoped to the paper, so it is not run."""
 
 
-def mask_sql(sql: str) -> str:
-    """Blank out comments and string literals, keeping every offset intact.
+def mask_sql_spans(sql: str) -> tuple[str, list[tuple[int, int, bool]]]:
+    """Blank out comments and string literals, and report where they were.
 
     The result has the same length as the input, so an index found in the mask
     addresses the same character in the original.  Single-quoted literals keep
     their SQL doubling rule (''); a quoted word therefore cannot be mistaken
     for a keyword, and a comment cannot hide one.
+
+    Every blanked region is also returned as (start, end, terminated), `end`
+    exclusive.  `terminated` is False when the construct ran off the end of the
+    input instead of finding its terminator -- a '--' comment on the last line,
+    or an unclosed '/*'.  Those regions are the one place where the mask and
+    the original disagree about what is code: the mask reads blank space, while
+    the original still reads a comment, so text spliced in there is swallowed.
+    Callers that write back into the original need this to place the insertion.
     """
     chars = list(sql)
     length = len(sql)
+    spans: list[tuple[int, int, bool]] = []
     index = 0
 
     while index < length:
@@ -412,30 +434,85 @@ def mask_sql(sql: str) -> str:
                     end += 2
                     continue
                 if sql[end] == "'":
-                    if end + 1 < length and sql[end + 1] == "'":
+                    if end + 1 < length and sql[end + 1] == "'":  # '' 在 SQL 中表示一个单引号字面量，不是字符串结束
                         end += 2
                         continue
-                    break
+                    break  #如果下一个字符不是单引号，说明当前这个单引号就是真正的字符串结束符，跳出循环
                 end += 1
-            for position in range(index, min(end + 1, length)):
+            stop = min(end + 1, length) #孤立未闭合的引号，模型抽风，直接全部空格不纠结右引号了
+            for position in range(index, stop):#[)  E'hello'-> E       ,E'DNKJA ->E      ，      
                 chars[position] = " "
+            spans.append((index, stop, end < length))
             index = end + 1
         elif char == "-" and sql.startswith("--", index):
             end = sql.find("\n", index)
-            end = length if end == -1 else end
-            for position in range(index, end):
+            terminated = end != -1
+            end = length if not terminated else end
+            for position in range(index, end):#从 -- 开头到换行符前（不含换行符）遍历
                 chars[position] = " "
+            spans.append((index, end, terminated))
             index = end
         elif char == "/" and sql.startswith("/*", index):
             end = sql.find("*/", index + 2)
-            end = length if end == -1 else end + 2
-            for position in range(index, min(end, length)):
+            terminated = end != -1
+            end = end + 2 if terminated else length  #如果找到了/*,或者没找到的话直接到最后一位都空掉
+            stop = min(end, length)
+            for position in range(index, stop):
                 chars[position] = " "
+            spans.append((index, stop, terminated))
             index = end
         else:
             index += 1
 
-    return "".join(chars)
+    return "".join(chars), spans  #返回涂好空白的sql和spans
+
+
+def mask_sql(sql: str) -> str:
+    """The masked text alone; see `mask_sql_spans` for the blanked regions."""
+    return mask_sql_spans(sql)[0]
+
+
+def live_position(position: int, spans: Sequence[tuple[int, int, bool]]) -> int:
+    """Move an insertion point out of any region that ran off the end.
+
+    Only such a region can hold one.  Every other insertion point comes from a
+    match on the mask, and a token that survives the mask is real code at that
+    offset -- so an extend or prepend point is already known to be outside
+    every comment.  An unterminated comment is the exception: the mask reads
+    the end of the input as blank space and offers it as a place to append,
+    while the original still reads a comment there.  A predicate spliced in at
+    that point disappears into the comment, and the scope silently loses its
+    paper_id filter.  Anchoring the insertion at the start of the region puts
+    it back in front of the comment.
+
+    At most one span can be unterminated -- it always runs to the end of the
+    input -- so a single pass is enough.
+    """
+    for start, end, terminated in spans:
+        if not terminated and start <= position <= end:#有没闭合的注释，拉到start位置，也就是空白的起始处
+            return start
+    return position
+
+
+# Named for what it is, and not PAPER_ID_RE: the citation parser further down
+# defines a PAPER_ID_RE of its own ("paper_id: 4" inside a "[来源: ...]"
+# bracket).  Two module-level names cannot share one identifier -- the later
+# definition wins for every reader, including this one, so the counter below
+# silently ran on the citation pattern instead of on this.
+PAPER_ID_TOKEN_RE = re.compile(r"\bpaper_id\b", re.IGNORECASE)
+
+
+def paper_id_count(text: str) -> int:
+    """How many paper_id tokens the text shows as live code."""
+    return len(PAPER_ID_TOKEN_RE.findall(text))
+
+
+USER_ID_TOKEN_RE = re.compile(r"\buser_id\b", re.IGNORECASE)
+
+
+def user_id_count(text: str) -> int:
+    """How many user_id tokens the text shows as live code."""
+    return len(USER_ID_TOKEN_RE.findall(text))
 
 
 def paren_pairs(masked: str) -> dict[int, int]:
@@ -452,7 +529,13 @@ def paren_pairs(masked: str) -> dict[int, int]:
     if stack:
         raise SQLGuardError("unbalanced '(' in the statement")
     return pairs
-
+'''
+eg:
+pairs = {
+    15: 58,   # 最外层括号：左括号在 15，右括号在 58
+    53: 57    # 内层括号：左括号在 53，右括号在 57
+}
+'''
 
 def depth_map(masked: str) -> list[int]:
     """Paren depth of every character; a '(' counts as its outer depth."""
@@ -465,7 +548,11 @@ def depth_map(masked: str) -> list[int]:
         if char == "(":
             depth += 1
     return depths
+'''
+SELECT (a + (b))
 
+[0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 2, 1, 0, 0, 0, 0]
+'''
 
 def _scope_end(
     masked: str, depths: list[int], pairs: dict[int, int], position: int, end: int
@@ -481,12 +568,12 @@ def _scope_end(
         return end
     opens = [
         open_index
-        for open_index in pairs
-        if open_index < position and depths[open_index] == depths[position] - 1
+        for open_index in pairs #遍历 pairs 字典的所有 key（即左括号的索引）
+        if open_index < position and depths[open_index] == depths[position] - 1#条件1：左括号在当前 position 之前  条件2：深度刚好比当前位置浅一层
     ]
     if not opens:
         return end
-    return pairs[max(opens)]
+    return pairs[max(opens)] #理论上没必要，但作为防御性编程：max(open)取最靠右的那个左括号,pairs[max(opens)]取对应的右括号索引，返回这个右括号索引作为当前 scope 的结束位置
 
 
 def _first_keyword_at_depth(
@@ -499,11 +586,43 @@ def _first_keyword_at_depth(
 ) -> int | None:
     for match in pattern.finditer(masked, start, end):
         if depths[match.start()] == depth:
-            return match.start()
+            return match.start() #找到第一个匹配的关键字，并且它的深度与指定的 depth 相同，返回这个关键字的起始位置。注意一旦匹配就会立马返回，一个深度匹配的关键字位置，后续的匹配就不会再继续搜索了。
     return None
 
 
-def guard_sql(sql: str, paper_id: int | None) -> str:
+def _where_body_end(
+    masked: str, depths: list[int], where_at: int, scope_end: int, depth: int
+) -> int:
+    """Where the scope's own WHERE clause stops.
+
+    The body runs until the scope's next clause (GROUP BY, ORDER BY, LIMIT,
+    ...), or to the end of the scope when there is none.  This is where the
+    existing condition has to be closed off when it is wrapped.
+    """
+    body_start = where_at + len("where")
+    clause_at = _first_keyword_at_depth(#group by,having,order by,limit等关键字的第一个位置
+        CLAUSE_RE, masked, depths, body_start, scope_end, depth
+    )
+    return scope_end if clause_at is None else clause_at
+
+
+def _where_body_is_empty(
+    masked: str, depths: list[int], where_at: int, scope_end: int, depth: int
+) -> bool:
+    """Whether the scope's WHERE clause has no condition of its own.
+
+    A WHERE whose body is empty -- nothing but whitespace, or nothing but a
+    comment, which the mask has already blanked to spaces -- has nothing to
+    combine with the predicate, so the predicate stands alone as the clause.
+    """
+    body_start = where_at + len("where")
+    body_end = _where_body_end(masked, depths, where_at, scope_end, depth)
+    return not masked[body_start:body_end].strip()
+
+
+def guard_sql(
+    sql: str, paper_id: int | None, user_id: int | None = None
+) -> str:
     """Return `sql` scoped to `paper_id`, or raise SQLGuardError.
 
     One predicate per scope that reads a target table, inserted into that
@@ -512,121 +631,281 @@ def guard_sql(sql: str, paper_id: int | None) -> str:
     through a subquery or a CTE is filtered inside that subquery, which is the
     only place the predicate would still mean anything.
 
-    `paper_id=None` is multi mode: there is no paper to scope to, so the
-    statement is passed through unchanged.  What is left of the guard is the
-    part that does not depend on the scope -- one read-only statement, and it
-    must read a table this session may see.  `papers` joins that set here and
-    only here, because a cross-paper answer needs the catalogue to name the
-    papers it compared.
+    `paper_id=None` is multi mode: there is no single paper to scope to, but
+    the statement is still scoped to the session's user.  Every scope reading
+    one of the three target tables gets
+    `paper_id IN (SELECT id FROM papers WHERE user_id = <id>)`, and every
+    scope reading `papers` gets `user_id = <id>`.  Passing `user_id=None`
+    keeps the historical passthrough for tools/tests that predate tenants;
+    ToolBox always supplies the user, so the web and CLI paths are scoped.
     """
     if not sql or not sql.strip():
         raise SQLGuardError("the SQL statement is empty")
 
-    masked = mask_sql(sql)
+    masked, spans = mask_sql_spans(sql)
 
-    statement_end_match = TRAILING_SEMICOLON_RE.search(masked)
-    end = statement_end_match.start() if statement_end_match else len(masked)
-    if ";" in masked[:end]:
+    statement_end_match = TRAILING_SEMICOLON_RE.search(masked)#正则找到最后一个分号
+    # 结果是 Match对象，；+空白字符，包含：
+# .start() = 19  （最后一个分号的位置）
+# .group() = ";  "  （分号+后面的空格）
+    end = statement_end_match.start() if statement_end_match else len(masked)  #如果返回None，说明不是分号/分号+空白结尾，end就是整个字符串的长度
+    if ";" in masked[:end]:#单语句校验
         raise SQLGuardError(
             "only one statement per call is allowed (a ';' was found before the end)"
         )
 
     body = masked[:end]
-    if not STATEMENT_START_RE.match(body):
+    if not STATEMENT_START_RE.match(body):#入口白名单：select 或 with 开头的语句才允许执行
         raise SQLGuardError(
             "only a read-only SELECT statement is allowed; it must start with "
             "SELECT or WITH"
         )
 
-    forbidden = FORBIDDEN_RE.search(body)
+    forbidden = FORBIDDEN_RE.search(body)#危险词黑名单
     if forbidden:
         raise SQLGuardError(
             f"'{forbidden.group(0).upper()}' is not allowed; only a read-only "
             f"SELECT over {' / '.join(MULTI_TABLES)} is accepted"
         )
 
-    if paper_id is None:
+    if paper_id is None:#多篇模式，确保查的是提供的那几张表
         if not MULTI_TABLE_REF_RE.search(body):
             raise SQLGuardError(
                 "the query reads none of the tables this session may see; query "
                 + ", ".join(MULTI_TABLES)
             )
-        return sql
+        if user_id is None:
+            # Legacy callers that predate tenants.  ToolBox always passes the
+            # session's user, so the web/CLI paths are scoped; this keeps the
+            # guard's historical passthrough available to tests/tools.
+            return sql
 
     # `papers` is readable only in multi mode.  Checking for it here rather
     # than relying on the injection loop is what makes that true: the loop
     # only filters the three target tables, so a JOIN to the catalogue would
     # otherwise come back unfiltered -- and `papers` holds the whole
     # content_tree of every paper in the library.
-    if CATALOGUE_REF_RE.search(body):
+    if paper_id is not None and CATALOGUE_REF_RE.search(body):#读papers表的查询在单论文模式下是不允许的
         raise SQLGuardError(
             f"the {CATALOGUE_TABLE} table is not readable in a single-paper "
             f"session; the paper's title is already in your context"
         )
-
-    pairs = paren_pairs(masked[:end])
-    depths = depth_map(masked[:end])
+#括号深度注入
+    #计算括号地图
+    pairs = paren_pairs(masked[:end])#返回左右括号位置元组
+    depths = depth_map(masked[:end])#返回各个位置的括号深度
 
     # Keyed by (insert position, paren depth, how to insert); every table read
     # in the same scope lands on the same key, so one clause covers them all.
+
+
+
+    #for match in TABLE_REF_RE.finditer(masked[:end]):
+    #print(f"完整匹配: {match.group(0)}")
+    #print(f"表名: {match.group('table')}")
+    #print(f"别名: {match.group('alias')}")
+    #print(f"位置: {match.span()}")
+
+   #完整匹配: FROM claims c
+    #表名: claims
+    #别名: c
+    #位置: (17, 30)
+
+    #完整匹配: JOIN users AS u
+    #表名: users
+    #别名: u
+    #位置: (31, 45)
+
     insertions: dict[tuple[int, int, str], list[str]] = {}
-    for match in TABLE_REF_RE.finditer(masked[:end]):
-        alias = match.group("alias")
+    # For an extend, where the original condition ends and has to be closed.
+    extend_ends: dict[tuple[int, int, str], int] = {}
+    # In multi mode both the catalogue and the three target tables need a
+    # predicate; `papers` is scoped by user_id, the target tables by the
+    # paper ids that belong to that user.  In single mode only the target
+    # tables appear (the catalogue is rejected above).
+    scoped_refs: list[tuple[re.Match[str], str]] = []
+    if paper_id is None:
+        assert user_id is not None
+        scoped_refs.extend(
+            (match, "catalogue")
+            for match in CATALOGUE_REF_RE.finditer(masked[:end])
+        )
+        scoped_refs.extend(
+            (match, "target") for match in TABLE_REF_RE.finditer(masked[:end])
+        )
+        scoped_refs.sort(key=lambda item: item[0].start())
+    else:
+        scoped_refs = [
+            (match, "target") for match in TABLE_REF_RE.finditer(masked[:end])
+        ]
+
+    #finditer在字符串中找到所有匹配正则表达式的位置，并逐个返回 match 对象
+    for match, kind in scoped_refs:#把每张表的表名抓出来，找到他们的表名、别名
+        alias = match.group("alias")#别名or表名
         if alias and alias.lower() in ALIAS_STOPWORDS:
             alias = None
         reference = alias or match.group("table")
-        predicate = f"{reference}.paper_id = {paper_id}"
+        if kind == "catalogue":
+            predicate = f"{reference}.user_id = {user_id}"
+        elif paper_id is None:
+            predicate = (
+                f"{reference}.paper_id IN "
+                f"(SELECT id FROM papers WHERE user_id = {user_id})"
+            )
+        else:
+            predicate = f"{reference}.paper_id = {paper_id}"#生成待注入的谓词
 
-        position = match.start()
+        position = match.start()#匹配内容的起始位置索引
         depth = depths[position]
-        scope_end = _scope_end(masked, depths, pairs, position, end)
+        scope_end = _scope_end(masked, depths, pairs, position, end)#匹配内容紧邻的右括号or end，返回当前表的作用域结束位置
         # Search from the end of the table name, not from the end of the match:
         # the alias group greedily swallows the next keyword ("FROM claims
         # WHERE ..." reads "WHERE" as an alias), and starting after it would
         # skip the very clause the predicate belongs in.
-        search_from = match.end("table")
+        search_from = match.end("table")#返回命名组 table 匹配到的内容的结束索引（即最后一个字符的下一个位置）
 
-        where_at = _first_keyword_at_depth(
+        where_at = _first_keyword_at_depth(#找当前表专属的where，join
             WHERE_RE, masked, depths, search_from, scope_end, depth
         )
+        body_end: int | None = None
         if where_at is not None:
-            # Just after the scope's own WHERE: extend that clause.
-            key = (where_at + len("where"), depth, "extend")
-        else:
+            # Just after the scope's own WHERE: extend that clause.  When the
+            # clause has no condition of its own there is nothing to extend --
+            # an AND with no right operand is a syntax error -- so the
+            # predicate stands alone as the whole clause instead.
+            at = where_at + len("where")
+            if _where_body_is_empty(masked, depths, where_at, scope_end, depth):
+                style = "standalone"
+            else:
+                style = "extend"
+                body_end = _where_body_end(masked, depths, where_at, scope_end, depth)
+        else:#没有where，直接group by或者没有group by之类的
             clause_at = _first_keyword_at_depth(
                 CLAUSE_RE, masked, depths, search_from, scope_end, depth
             )
             if clause_at is not None:
                 # Before GROUP BY / ORDER BY / LIMIT: a new WHERE clause.
-                key = (clause_at, depth, "prepend")
+                at, style = clause_at, "prepend"#放在clause前
             else:
                 # End of the scope: the end of the statement, or just inside
                 # the ')' that closes the enclosing subquery.
-                key = (scope_end, depth, "append")
+                at, style = scope_end, "append"#clause都没有，放最末尾
+        # An append point is the end of the input, and a comment running to the
+        # end of the input still owns that offset -- the mask reads it as blank
+        # space, the statement reads it as comment.  Pull the insertion in
+        # front of the comment, or the predicate is silently swallowed and the
+        # scope runs unfiltered.
+        key = (live_position(at, spans), depth, style)#检查注释是否闭合，选择插入位置；
+        if body_end is not None:
+            # Where the original condition has to be closed off again.
+            extend_ends[key] = live_position(body_end, spans)
         insertions.setdefault(key, []).append(predicate)
 
-    if not insertions:
+    if not insertions:#这个查询没有读取当前会话允许访问的任何表，请查询 experiments、claims 或 text_chunks 这些表。
         raise SQLGuardError(
             "the query reads none of the tables this session may see; query "
             "experiments, claims or text_chunks"
         )
+    # Collect the edits first, then apply them right to left so an earlier
+    # splice cannot move a later one's offset.
+    edits: list[tuple[int, str]] = []
+    inserted = 0
+    for (position, _depth, style), predicates in insertions.items():
+        unique = list(dict.fromkeys(predicates)) #假如一个spans有多个predicate，去重
+        inserted += len(unique)
+        joined = " AND ".join(unique) #同一作用域的多个谓词用 AND 连成一条合取式
+        if style == "extend":
+            # The original condition is closed off, not merely appended to.
+            # AND binds tighter than OR, so " (pred) AND a = 1 OR b = 2" is
+            # read as "((pred) AND a = 1) OR b = 2": the OR branch sits outside
+            # the predicate and returns the other papers' rows.  Wrapping the
+            # existing condition makes all of it the AND's right operand.
+            edits.append((position, f" ({joined}) AND ("))
+            edits.append((extend_ends[(position, _depth, style)], ")"))
+        elif style == "standalone":
+            edits.append((position, f" ({joined}) "))
+        elif style == "prepend":
+            edits.append((position, f"WHERE ({joined}) "))
+        else:
+            edits.append((position, f" WHERE ({joined})"))
 
     guarded = sql
-    for (position, _depth, style), predicates in sorted(
-        insertions.items(), reverse=True
-    ):
-        joined = " AND ".join(dict.fromkeys(predicates))
-        if style == "extend":
-            text = f" ({joined}) AND "
-        elif style == "prepend":
-            text = f"WHERE ({joined}) "
-        else:
-            text = f" WHERE ({joined})"
+    for position, text in sorted(edits, reverse=True):
         guarded = guarded[:position] + text + guarded[position:]
 
+    # The splice writes into the original at offsets the mask computed, so the
+    # result is checked rather than trusted: re-mask it and count the paper_id
+    # tokens that are still visible as code.  Every predicate inserted should
+    # still be one of them, on top of whatever the statement itself wrote in
+    # the clear.  A missing one was swallowed -- by a comment, or by anything
+    # else that makes a position stop meaning what the mask said -- and its
+    # scope would have run unfiltered, so the statement is rejected instead of
+    # run.  This is the backstop for the whole class, not just for comments.
+    if paper_id is None:
+        # Every multi-mode predicate carries exactly one user_id: the
+        # catalogue predicate directly, the target predicates inside the
+        # papers subquery.
+        assert user_id is not None
+        expected = user_id_count(masked) + inserted
+        if user_id_count(mask_sql(guarded)) != expected:
+            raise SQLGuardError(
+                "the user_id filter could not be placed outside a comment in "
+                "every scope that reads a table; the statement is rejected "
+                "rather than run unfiltered"
+            )
+    else:
+        expected = paper_id_count(masked) + inserted
+        if paper_id_count(mask_sql(guarded)) != expected:
+            raise SQLGuardError(
+                "the paper_id filter could not be placed outside a comment in "
+                "every scope that reads a table; the statement is rejected "
+                "rather than run unfiltered"
+            )
+
     return guarded
+'''
+输入: SELECT * FROM claims WHERE claim_type = 'limitation'
+输出: SELECT * FROM claims WHERE (claims.paper_id = 4) AND  claim_type = 'limitation'
+
+输入: SELECT * FROM claims WHERE -- c
+输出: SELECT * FROM claims WHERE (claims.paper_id = 4)  -- c
+
+输入: SELECT * FROM claims GROUP BY claim_type
+输出: SELECT * FROM claims WHERE (claims.paper_id = 4) GROUP BY claim_type
+
+输入: SELECT * FROM claims
+输出: SELECT * FROM claims WHERE (claims.paper_id = 4)
 
 
+'''
+'''
+1. extend（扩展）
+
+# 原始：SELECT * FROM t WHERE x=1
+# 插入位置：WHERE 之后
+# 结果：SELECT * FROM t WHERE (user_id=123) AND x=1
+
+2. prepend（前置）
+
+# 原始：SELECT * FROM t group by x
+# 插入位置：GROUP BY 之前
+# 结果：SELECT * FROM t WHERE (user_id=123) group by x
+
+
+3. 默认（普通插入）
+
+# 原始：SELECT * FROM t
+# 结果：SELECT * FROM t WHERE (user_id=123)
+
+4. standalone（WHERE 空子句）
+
+# 原始：SELECT * FROM t WHERE -- 注释
+# 说明：WHERE 后面没有条件（只有注释，已被掩码抹成空格），
+#       此时不能再接 AND，否则 AND 没有右操作数，报语法错误。
+# 插入位置：WHERE 之后
+# 结果：SELECT * FROM t WHERE (user_id=123) -- 注释
+
+'''
 # --------------------------------------------------------------------------- #
 # Result shaping
 # --------------------------------------------------------------------------- #
@@ -827,11 +1106,11 @@ def normalise_chunk_types(raw: Any) -> list[str]:
 class ToolBox:
     """The three tools, bound to one paper -- or to the whole library.
 
-    `paper_id=None` is the multi-paper mode, and it is the only switch there
-    is: the guard stops scoping the SQL, the vector searches stop filtering and
-    start reporting which paper each hit came from, and the citation check
-    starts asking which paper a citation belongs to.  Everything else -- the
-    read-only connection, the row caps, the similarity floor -- is unchanged.
+    `paper_id=None` is the multi-paper mode: the guard scopes every scope to
+    the session's user instead of one paper, the vector searches report which
+    paper each hit came from, and the citation check asks which paper a
+    citation belongs to.  Everything else -- the read-only connection, the row
+    caps, the similarity floor -- is unchanged.
     """
 
     def __init__(
@@ -842,10 +1121,12 @@ class ToolBox:
         top_k: int,
         max_rows: int,
         max_cell_chars: int,
+        user_id: int = 1,
     ) -> None:
         self.conn = conn
         self.embedder = embedder
         self.paper_id = paper_id
+        self.user_id = user_id
         self.multi = paper_id is None
         self.top_k = top_k
         self.max_rows = max_rows
@@ -858,7 +1139,7 @@ class ToolBox:
     # -- catalogue -------------------------------------------------------- #
 
     def library(self) -> dict[int, str]:
-        """paper_id -> title for every paper in the database.
+        """paper_id -> title for every paper owned by the session's user.
 
         One query, cached: the model needs the real titles to cite, and the
         reader needs them to label the picker, so both read from here rather
@@ -866,7 +1147,10 @@ class ToolBox:
         """
         if self._library is None:
             with self.conn.cursor() as cur:
-                cur.execute("SELECT id, title FROM papers ORDER BY id")
+                cur.execute(
+                    "SELECT id, title FROM papers WHERE user_id = %s ORDER BY id",
+                    (self.user_id,),
+                )
                 self._library = {
                     int(paper_id): (title or "(untitled)")
                     for paper_id, title in cur.fetchall()
@@ -877,7 +1161,7 @@ class ToolBox:
 
     def execute_sql(self, sql: str) -> str:
         try:
-            guarded = guard_sql(sql, self.paper_id)
+            guarded = guard_sql(sql, self.paper_id, self.user_id)
         except SQLGuardError as exc:
             return dumps({"error": f"SQL rejected: {exc}"})
 
@@ -915,7 +1199,7 @@ class ToolBox:
         Loaded once per session from the three tables, so checking a citation
         costs no query.  This is the only truth about what a paper's rows
         actually cite: a citation outside it was not returned by any tool.  In
-        multi mode the index covers the whole library, which is what makes a
+        multi mode the index covers the user's library, which is what makes a
         citation naming the wrong paper detectable.
         """
         if self._evidence is None:
@@ -923,7 +1207,12 @@ class ToolBox:
             with self.conn.cursor() as cur:
                 for table in TARGET_TABLES:
                     if self.multi:
-                        cur.execute(f"SELECT DISTINCT paper_id, evidence_path FROM {table}")
+                        cur.execute(
+                            f"SELECT DISTINCT paper_id, evidence_path FROM {table} "
+                            f"WHERE paper_id IN ("
+                            f"  SELECT id FROM papers WHERE user_id = %s)",
+                            (self.user_id,),
+                        )
                     else:
                         cur.execute(
                             f"SELECT DISTINCT paper_id, evidence_path FROM {table} "
@@ -1085,6 +1374,8 @@ class ToolBox:
             # query the model would have to remember to run.
             source = f"{table} t JOIN papers p ON p.id = t.paper_id"
             select = "t.paper_id, p.title AS paper_title, " + select
+            conditions.insert(0, "p.user_id = %s")
+            params.append(self.user_id)
         else:
             conditions.insert(0, "t.paper_id = %s")
             params.append(self.paper_id)
@@ -1292,10 +1583,11 @@ TOOLS = [
 def build_tools(multi: bool) -> list[dict[str, Any]]:
     """The three function schemas, with the SQL contract for this mode."""
     if not multi:
-        return copy.deepcopy(TOOLS)
+        return copy.deepcopy(TOOLS)#Python 标准库 copy 模块中的深拷贝函数
+    #深拷贝 = 把原来的东西完完整整复制一份新的，新副本和原件之间没有任何关联，修改其中一个不会影响另一个
     tools = copy.deepcopy(TOOLS)
     function = tools[0]["function"]
-    function["description"] = SQL_TOOL_DESCRIPTION[True]
+    function["description"] = SQL_TOOL_DESCRIPTION[True]#改为多篇模式的描述
     function["parameters"]["properties"]["sql"]["description"] = SQL_ARGUMENT_DESCRIPTION[True]
     return tools
 
@@ -1329,6 +1621,8 @@ class ChatClient:
         max_tokens: int,
         temperature: float,
         enable_thinking: bool | None,
+        before_request: Callable[[], None] | None = None,
+        on_usage: Callable[[Any], None] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
@@ -1338,6 +1632,8 @@ class ChatClient:
         self.max_tokens = max_tokens
         self.temperature = temperature
         self.enable_thinking = enable_thinking
+        self.before_request = before_request
+        self.on_usage = on_usage
 
     def complete(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
@@ -1362,8 +1658,15 @@ class ChatClient:
         }
         url = f"{self.base_url}/chat/completions"
 
+        # Budget is checked once per logical completion, not once per retry:
+        # a retry is an extra provider hit, but the retry policy already caps
+        # how many of those can happen.
+        if self.before_request is not None:
+            self.before_request()
+
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
+            retry_after: float | None = None
             try:
                 response = requests.post(
                     url, headers=headers, json=payload, timeout=self.timeout
@@ -1377,19 +1680,30 @@ class ChatClient:
                     )
                     if response.status_code not in self.RETRY_STATUS:
                         raise last_error
+                    retry_after = retry_after_seconds(response.headers)
                 else:
                     try:
-                        message = response.json()["choices"][0]["message"]
+                        payload = response.json()
+                        message = payload["choices"][0]["message"]
                     except (ValueError, KeyError, IndexError, TypeError) as exc:
                         last_error = ChatError(f"unreadable response: {exc}")
                     else:
                         if isinstance(message, dict):
+                            if self.on_usage is not None:
+                                try:
+                                    self.on_usage(payload.get("usage"))
+                                except Exception as exc:
+                                    warn(f"could not record usage: {exc}")
                             return message
                         last_error = ChatError("empty completion message")
 
             if attempt < self.max_retries:
-                delay = min(2**attempt, 8)
-                warn(f"chat call failed ({last_error}); retrying in {delay}s")
+                delay = delay_for(
+                    attempt, cap=8.0, retry_after=retry_after
+                )
+                warn(
+                    f"chat call failed ({last_error}); retrying in {delay:.1f}s"
+                )
                 time.sleep(delay)
 
         raise ChatError(f"chat call failed after {self.max_retries + 1} attempts: {last_error}")
@@ -1425,25 +1739,25 @@ class Agent:
         self.history_rounds = history_rounds
         self.verify_evidence = verify_evidence
         self.tools = build_tools(toolbox.multi)
-        self.history: list[dict[str, Any]] = []
+        self.history: list[dict[str, Any]] = []#定义类型+初始化为空列表，存储对话历史
         # The papers the last answer cited, for whoever renders it.  Kept on
         # the agent because it is resolved from the answer the model produced,
         # before the verification notice is appended to it.
         self.last_citations: list[dict[str, Any]] = []
 
-    @property
+    @property#装饰器，下面的方法变成一个只读属性，调用时不用加括号，obj.multi即可
     def multi(self) -> bool:
         return self.toolbox.multi
 
-    def clear(self) -> None:
-        self.history.clear()
+    def clear(self) -> None:#obj.clear()，清空对话历史
+        self.history.clear()#清空history列表中的所有元素
 
     def ask(self, question: str) -> str:
         messages: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
-        messages.extend(self.history)
+        messages.extend(self.history)#把history列表中的每个元素依次添加到messages列表的末尾，保持对话上下文
         messages.append({"role": "user", "content": question})
 
-        answer: str | None = None
+        answer: str | None = None #类型注解str | None，初始赋值None
         for step in range(self.max_steps):
             message = self.client.complete(messages, tools=self.tools)
             tool_calls = message.get("tool_calls")
@@ -1539,22 +1853,31 @@ def preview_arguments(arguments: dict[str, Any]) -> str:
 # Session setup
 # --------------------------------------------------------------------------- #
 
+#psycopg2​ 是 Python 编程语言中最流行的 PostgreSQL 数据库适配器（即驱动程序）。它允许 Python 程序连接并操作 PostgreSQL 数据库，执行 SQL 查询、管理事务等。
 
-def connect_readonly(dsn: str) -> "psycopg2.extensions.connection":
+def connect_readonly(dsn: str) -> "psycopg2.extensions.connection": #TCP连接对象类型注解，""惰性求值，仅当静态类型检查工具orIDE分析代码时才会解析它
     """A connection that physically cannot write, whatever SQL reaches it."""
-    conn = psycopg2.connect(dsn)
-    conn.set_session(readonly=True, autocommit=True)
-    with conn.cursor() as cur:
-        cur.execute(f"SET statement_timeout = {STATEMENT_TIMEOUT_MS}")
-    return conn
+    conn = psycopg2.connect(dsn) #向PostgreSQL发起TCP连接，拿到一根真实的网络通信管道
+    conn.set_session(readonly=True, autocommit=True)#当前事务设置为只读模式，物理级防删。并且自动提交事务，查询结束后立即释放数据库锁，不会因为忘记commit阻塞后续操作。这样可以确保连接不会对数据库进行任何写操作。
+    with conn.cursor() as cur: #conn负责建立连接，cur负责发送sql语句、接收数据库结果集。with语句可以确保在代码块结束时无论正常or异常都会cur.close(),自动关闭游标，释放资源。
+        cur.execute(f"SET statement_timeout = {STATEMENT_TIMEOUT_MS}")#postgresql的内置命令：语句超时设置，单位为毫秒。超过这个时间，数据库会自动中止当前查询，防止长时间运行的查询占用资源。
+    return conn#返回一个只读、自动提交事务释放锁、语句超时设置的安全PostgreSQL连接对象。
 
 
 def paper_context(
-    conn: "psycopg2.extensions.connection", paper_id: int
+    conn: "psycopg2.extensions.connection",
+    paper_id: int,
+    user_id: int | None = None,
 ) -> tuple[str, str, str]:
     """Return (title, row counts per table, the chunk_types in use)."""
     with conn.cursor() as cur:
-        cur.execute("SELECT title FROM papers WHERE id = %s", (paper_id,))
+        if user_id is None:
+            cur.execute("SELECT title FROM papers WHERE id = %s", (paper_id,))
+        else:
+            cur.execute(
+                "SELECT title FROM papers WHERE id = %s AND user_id = %s",
+                (paper_id, user_id),
+            )
         row = cur.fetchone()
         if row is None:
             raise LookupError(
@@ -1579,6 +1902,7 @@ def paper_context(
 
 def library_context(
     conn: "psycopg2.extensions.connection",
+    user_id: int = 1,
     limit: int = DEFAULT_LIBRARY_PROMPT_LIMIT,
 ) -> tuple[str, str, str]:
     """Return (the paper catalogue, library-wide counts, the chunk_types in use).
@@ -1586,18 +1910,30 @@ def library_context(
     The multi-mode counterpart of paper_context.  There is no single paper to
     describe, so the model is handed the catalogue instead: it cannot cite a
     paper_id it has never been told exists, and the prompt is the only place
-    that can tell it before its first tool call.
+    that can tell it before its first tool call.  The catalogue and the counts
+    are scoped to the session's user.
     """
     with conn.cursor() as cur:
-        cur.execute("SELECT id, title FROM papers ORDER BY id")
+        cur.execute(
+            "SELECT id, title FROM papers WHERE user_id = %s ORDER BY id",
+            (user_id,),
+        )
         rows = cur.fetchall()
 
         counts = []
         for table in TARGET_TABLES:
-            cur.execute(f"SELECT count(*) FROM {table}")
+            cur.execute(
+                f"SELECT count(*) FROM {table} WHERE paper_id IN "
+                f"(SELECT id FROM papers WHERE user_id = %s)",
+                (user_id,),
+            )
             counts.append(f"{table}={cur.fetchone()[0]}")
 
-        cur.execute("SELECT DISTINCT unnest(chunk_types) FROM text_chunks")
+        cur.execute(
+            "SELECT DISTINCT unnest(chunk_types) FROM text_chunks "
+            "WHERE paper_id IN (SELECT id FROM papers WHERE user_id = %s)",
+            (user_id,),
+        )
         chunk_types = sorted(value for (value,) in cur.fetchall() if value)
 
     shown = rows[:limit]
@@ -1941,11 +2277,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         try:
             if args.multi:
-                library, counts, chunk_types = library_context(conn)
+                library, counts, chunk_types = library_context(conn, 1)
                 prompt = build_multi_system_prompt(library, counts, chunk_types)
                 scope = "多篇全局（跨库）"
             else:
-                title, counts, chunk_types = paper_context(conn, args.paper_id)
+                title, counts, chunk_types = paper_context(conn, args.paper_id, 1)
                 prompt = build_system_prompt(args.paper_id, title, counts, chunk_types)
                 scope = f"paper_id={args.paper_id}  {title}"
         except LookupError as exc:
@@ -1978,6 +2314,7 @@ def main(argv: list[str] | None = None) -> int:
             top_k=args.top_k,
             max_rows=args.max_rows,
             max_cell_chars=DEFAULT_CELL_CHARS,
+            user_id=1,
         )
         agent = Agent(
             client=client,

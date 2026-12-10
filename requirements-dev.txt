@@ -1,0 +1,6 @@
+-r requirements.txt
+
+# 服务层测试与静态检查。CI 用的是 requirements-ci.txt（不含 MinerU）。
+pytest==8.3.3
+httpx==0.27.2
+ruff==0.7.4

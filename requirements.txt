@@ -39,6 +39,14 @@ pydantic==2.14.1
 # /api/upload 真正被调用时才失败，排查成本高，所以显式列出。
 python-multipart==0.0.32
 
+# --- 服务层 ---------------------------------------------------------------
+# 类型化的 .env 读取：启动时就拒绝缺字段，而不是第一次请求才 503。
+pydantic-settings==2.6.1
+# 签名会话 Cookie（APP_PASSWORD 开启鉴权时使用）。
+itsdangerous==2.2.0
+# /metrics。
+prometheus-client==0.21.0
+
 # --- PDF 解析 -------------------------------------------------------------
 # 提供 mineru-kit 可执行文件（mineru 包的 console script），parse_pdf.py 依赖它。
 #
@@ -49,3 +57,8 @@ python-multipart==0.0.32
 # 安装后确认可执行文件在（parse_pdf.py 会依次找 PATH 和 .venv/Scripts/）：
 #   ls .venv/Scripts/ | grep mineru-kit
 mineru==4.0.12
+
+# 文本层辅助：MinerU 偶尔把同几行里的多个数值并进一个单元格
+# （"71.533.9170.093"），用同一页 PDF 的文本层把它们拆回
+# "71.53 3.917 0.093"。纯本地文本提取，不做 OCR，也不用视觉模型。
+pypdf==6.21.2

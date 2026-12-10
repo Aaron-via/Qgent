@@ -1,0 +1,14 @@
+# Minimal scrape config. With one API process this is enough; with N uvicorn
+# workers each process exposes its own counters on whichever worker answers
+# /metrics, so either enable prometheus_client multiprocess mode or scrape
+# each worker on its own port.
+global:
+  scrape_interval: 15s
+
+rule_files:
+  - prometheus-alerts.yml
+
+scrape_configs:
+  - job_name: qgent
+    static_configs:
+      - targets: ['127.0.0.1:8000']

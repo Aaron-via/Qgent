@@ -1,0 +1,31 @@
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+# The first-generation scripts predate the service layer and are not being
+# reformatted; CI checks the new package and its tests.
+extend-exclude = [
+    "extract_pipeline.py",
+    "chat_agent.py",
+    "parse_pdf.py",
+    "build_content_tree.py",
+    "pdf_text_layer.py",
+    "table_rows.py",
+    "reclassify_rows.py",
+    "shadow_table_rows.py",
+    "embed_claims.py",
+    "check_completeness.py",
+    "test_pipeline_e2e.py",
+    "test_sql_guard.py",
+    "test_pdf_text_layer.py",
+    "web",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+# B008: FastAPI's File(...) / Depends(...) idiom is a call in a default by
+# design. The rest are ordinary style choices.
+ignore = ["E501", "B008"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
