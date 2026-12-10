@@ -76,6 +76,10 @@
         --chip: #f0efed;
 
         --danger: #b4432f;
+        /* Partial: the paper is usable but the last run could not store
+           everything it extracted.  Not an error, so not --danger. */
+        --warn: #8a5a12;
+        --warn-soft: #f7edda;
         --radius-panel: 10px;
         --sidebar-w: 280px;
         --header-h: 60px;
@@ -276,6 +280,10 @@
         color: var(--danger);
         white-space: normal;
       }
+      .task-msg.warn {
+        color: var(--warn);
+        white-space: normal;
+      }
       .steps {
         display: flex;
         align-items: center;
@@ -317,6 +325,12 @@
       .step.failed .step-dot {
         background: var(--danger);
       }
+      .step.warn {
+        color: var(--warn);
+      }
+      .step.warn .step-dot {
+        background: var(--warn);
+      }
       @keyframes pulse-dot {
         0%,
         100% {
@@ -349,6 +363,11 @@
       .bar.failed > i {
         width: 100%;
         background: var(--danger);
+        animation: none;
+      }
+      .bar.warn > i {
+        width: 100%;
+        background: var(--warn);
         animation: none;
       }
       @keyframes slide {
@@ -425,6 +444,19 @@
         background: var(--brand-soft);
         color: var(--brand);
         white-space: nowrap;
+      }
+      .badge-partial {
+        font-size: 11px;
+        padding: 1px 7px;
+        border-radius: 999px;
+        background: var(--warn-soft);
+        color: var(--warn);
+        white-space: nowrap;
+        cursor: pointer;
+      }
+      .badge-partial:hover {
+        background: var(--warn);
+        color: #fff;
       }
       .empty-hint {
         padding: 10px;
@@ -1586,6 +1618,15 @@
             const domain = paper.domain
               ? '<span class="domain">' + escapeHtml(paper.domain) + '</span>'
               : '';
+            const partial = paper.missing
+              ? '<span class="badge-partial" data-repair="' +
+                paper.id +
+                '" title="上次抽取有 ' +
+                paper.missing +
+                ' 个单元没入库；点这里重新抽取这些单元">缺 ' +
+                paper.missing +
+                ' 项 · 补全</span>'
+              : '';
             return (
               '<button class="paper' +
               active +
@@ -1599,6 +1640,7 @@
               '</div>' +
               '<div class="paper-meta">' +
               domain +
+              partial +
               '</div></button>'
             );
           })
@@ -1611,9 +1653,29 @@
       }
 
       el.papers.addEventListener('click', function (event) {
+        // The badge sits inside the paper button, so it is checked first: a
+        // click on it means "repair this paper", not "open this paper".
+        const repair = event.target.closest('.badge-partial');
+        if (repair) {
+          event.stopPropagation();
+          event.preventDefault();
+          startRepair(Number(repair.dataset.repair));
+          return;
+        }
         const button = event.target.closest('.paper');
         if (button) selectPaper(Number(button.dataset.id));
       });
+
+      // Repair: re-extract the units the report lists as missing, in the
+      // background, with the same card an upload gets.
+      async function startRepair(paperId) {
+        try {
+          const started = await api('/api/repair/' + paperId, { method: 'POST' });
+          trackTask(started.task_id, started.filename);
+        } catch (error) {
+          showFailedCard('补全', error.message);
+        }
+      }
 
       function selectPaper(paperId) {
         // In multi mode the conversation is not bound to a paper, so clicking
@@ -2274,13 +2336,22 @@
         queued: ['排队中…', 'pending'],
         parsing: ['MinerU 解析 PDF…', 'active'],
         extracting: ['抽取实验 / 声明 / 正文并入库…', 'active'],
+        repairing: ['重新抽取未入库的单元…', 'active'],
         done: ['解析与入库完成', 'done'],
+        partial: ['已入库，但有单元未能抽取', 'warn'],
         failed: ['处理失败', 'failed'],
       };
+      // The three ways a card can end.  `warn` reads as finished, not broken,
+      // so it borrows none of failed's weight.
+      const KIND_CLASS = { done: ' done', failed: ' failed', warn: ' warn' };
 
       function trackTask(taskId, filename) {
+        // A deduplicated repair returns the id of a task that already has a
+        // card; do not create a second one polling the same task.
+        if (document.querySelector('.task[data-task-id="' + taskId + '"]')) return;
         const card = document.createElement('div');
         card.className = 'task';
+        card.dataset.taskId = taskId;
         card.innerHTML =
           '<div class="task-top">' +
           '<span class="task-name">' +
@@ -2310,7 +2381,9 @@
             clearInterval(timer);
             await loadPapers();
             if (task.paper_id) selectPaper(task.paper_id);
-            setTimeout(() => card.remove(), 4000);
+            // A partial import leaves a message worth acting on, so its card
+            // stays until it is dismissed; a clean one has nothing to say.
+            if (task.stage !== 'partial') setTimeout(() => card.remove(), 4000);
           } else if (task.status === 'failed') {
             clearInterval(timer);
           }
@@ -2319,12 +2392,13 @@
 
       function paint(card, stage, message) {
         const [label, kind] = STAGES[stage] || [stage, 'pending'];
+        const suffix = KIND_CLASS[kind] || '';
         const bar = card.querySelector('.bar');
-        bar.className = 'bar' + (kind === 'done' ? ' done' : kind === 'failed' ? ' failed' : '');
+        bar.className = 'bar' + suffix;
 
         const msg = card.querySelector('.task-msg');
         msg.textContent = label + (message ? ' · ' + message : '');
-        msg.className = 'task-msg' + (kind === 'failed' ? ' failed' : '');
+        msg.className = 'task-msg' + suffix;
 
         const parse = card.querySelector('[data-step="parse"]');
         const extract = card.querySelector('[data-step="extract"]');
@@ -2339,12 +2413,14 @@
           }
         } else if (stage === 'parsing') {
           parse.classList.add('active');
-        } else if (stage === 'extracting') {
+        } else if (stage === 'extracting' || stage === 'repairing') {
           parse.classList.add('done');
           extract.classList.add('active');
-        } else if (stage === 'done') {
+        } else if (stage === 'done' || stage === 'partial') {
+          // Both stages ran; `partial` means the run finished with rows it
+          // could not store, so the step is marked rather than painted green.
           parse.classList.add('done');
-          extract.classList.add('done');
+          extract.classList.add(stage === 'partial' ? 'warn' : 'done');
         }
       }
 
