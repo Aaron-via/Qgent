@@ -15,6 +15,33 @@ INSERT INTO users (email, password_hash, storage_prefix)
 VALUES ('owner@local', '!bootstrap', '')
 ON CONFLICT (email) DO NOTHING;
 
+-- Scoped registration invites (see migrations/007_invites.sql).
+CREATE TABLE IF NOT EXISTS invites (
+    id         BIGSERIAL PRIMARY KEY,
+    code       TEXT UNIQUE NOT NULL,
+    email      TEXT,
+    max_uses   INTEGER NOT NULL DEFAULT 1 CHECK (max_uses > 0),
+    used       INTEGER NOT NULL DEFAULT 0 CHECK (used >= 0),
+    expires_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_invites_open
+    ON invites (code)
+    WHERE used < max_uses;
+
+-- Distributed rate limiting (see migrations/008_rate_limits.sql).
+CREATE TABLE IF NOT EXISTS rate_limits (
+    bucket       TEXT NOT NULL,
+    key          TEXT NOT NULL,
+    window_start TIMESTAMPTZ NOT NULL,
+    count        INTEGER NOT NULL,
+    PRIMARY KEY (bucket, key, window_start)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rate_limits_window
+    ON rate_limits (window_start);
+
 CREATE TABLE papers (
     id SERIAL PRIMARY KEY,
     user_id BIGINT NOT NULL DEFAULT 1 REFERENCES users(id),

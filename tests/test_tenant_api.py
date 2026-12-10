@@ -187,3 +187,111 @@ def test_registration_with_invite_creates_an_isolated_account(tenant_db) -> None
             json={"email": "new@example.com", "password": "long-enough"},
         )
         assert login.status_code == 200
+
+
+def test_scoped_invites_are_single_use_and_email_bound(tenant_db) -> None:
+    from qgent.db import Database
+    from qgent.users import InviteRepo
+
+    dsn, *_ = tenant_db
+    settings = Settings(
+        _env_file=None,
+        database_url=dsn,
+        multi_tenant=True,
+        admin_password="owner-pw",
+        secret_key="tenant-test-secret",
+        registration_invite_code="",  # no master code: invites only
+        register_rate_limit="100/hour",
+        password_min_length=8,
+        auto_migrate=False,
+        embed_worker=False,
+    )
+    db = Database(dsn, minconn=1, maxconn=2)
+    invites = InviteRepo(db)
+    try:
+        bound = invites.create(email="bound@example.com", max_uses=1)
+        open_code = invites.create(max_uses=1)
+        expired = invites.create(days=-1)
+
+        app = create_app(settings)
+        with TestClient(app) as client:
+            # The login screen offers registration because invites exist.
+            assert client.get("/api/session").json()["registration"] is True
+
+            # Wrong email for an email-bound invite.
+            wrong = client.post(
+                "/api/register",
+                json={
+                    "email": "someone@example.com",
+                    "password": "long-enough",
+                    "invite_code": bound.code,
+                },
+            )
+            assert wrong.status_code == 403
+
+            # Expired invite.
+            dead = client.post(
+                "/api/register",
+                json={
+                    "email": "late@example.com",
+                    "password": "long-enough",
+                    "invite_code": expired.code,
+                },
+            )
+            assert dead.status_code == 403
+
+            ok = client.post(
+                "/api/register",
+                json={
+                    "email": "bound@example.com",
+                    "password": "long-enough",
+                    "invite_code": bound.code,
+                },
+            )
+            assert ok.status_code == 200, ok.text
+
+        # The bound invite is spent.
+        with TestClient(app) as again:
+            reuse = again.post(
+                "/api/register",
+                json={
+                    "email": "bound@example.com",
+                    "password": "long-enough",
+                    "invite_code": bound.code,
+                },
+            )
+            assert reuse.status_code in (403, 409)
+
+            second = again.post(
+                "/api/register",
+                json={
+                    "email": "second@example.com",
+                    "password": "long-enough",
+                    "invite_code": open_code.code,
+                },
+            )
+            assert second.status_code == 200, second.text
+    finally:
+        db.close()
+
+
+def test_db_rate_limiter_is_shared_across_clients(tenant_db) -> None:
+    from qgent.db import Database
+    from qgent.security import DbRateLimiter
+
+    dsn, *_ = tenant_db
+    db = Database(dsn, minconn=1, maxconn=2)
+    try:
+        limiter = DbRateLimiter(db)
+        assert limiter.allow("login:1.2.3.4", "2/min") == (True, 0.0)
+        assert limiter.allow("login:1.2.3.4", "2/min") == (True, 0.0)
+        allowed, retry_after = limiter.allow("login:1.2.3.4", "2/min")
+        assert allowed is False
+        assert retry_after > 0
+        # Another key has its own window.
+        assert limiter.allow("login:5.6.7.8", "2/min")[0] is True
+        # Unlimited specs never touch the table.
+        assert limiter.allow("chat:x", "0/min") == (True, 0.0)
+        assert limiter.prune(window_seconds=3600) >= 0
+    finally:
+        db.close()

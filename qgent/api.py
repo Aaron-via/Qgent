@@ -37,6 +37,7 @@ from .migrations import apply_migrations
 from .security import (
     COOKIE_NAME,
     Auth,
+    DbRateLimiter,
     RateLimiter,
     UserAuth,
     client_key,
@@ -44,7 +45,13 @@ from .security import (
 )
 from .sessions import SessionManager, SessionUnavailable
 from .tasks import TaskRepo
-from .users import User, UserRepo, ensure_bootstrap
+from .users import (
+    InviteRejected,
+    InviteRepo,
+    User,
+    UserRepo,
+    ensure_bootstrap,
+)
 
 _PUBLIC_PATHS = frozenset(
     {
@@ -140,9 +147,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.repo = TaskRepo(db)
         app.state.sessions = SessionManager(settings, db)
         app.state.user_repo = UserRepo(db)
+        app.state.invite_repo = InviteRepo(db)
         app.state.user_auth = UserAuth(settings, app.state.user_repo)
         app.state.auth = Auth(settings)
-        app.state.limiter = RateLimiter()
+        app.state.limiter = (
+            DbRateLimiter(db)
+            if settings.rate_limit_backend == "postgres"
+            else RateLimiter()
+        )
         app.state.stop = threading.Event()
 
         worker: threading.Thread | None = None
@@ -321,6 +333,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         return user
 
+    def _registration_open(request: Request) -> bool:
+        repo: InviteRepo | None = getattr(
+            request.app.state, "invite_repo", None
+        )
+        return bool(repo is not None and repo.any_available())
+
     # -- shell / health ---------------------------------------------------
     @app.get("/")
     def index() -> FileResponse:
@@ -366,7 +384,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "user": serialize_user(user) if user is not None else None,
                 "registration": bool(
                     settings.registration_invite_code.strip()
-                ),
+                )
+                or _registration_open(request),
             }
         auth: Auth = state(request).auth
         authenticated = (
@@ -419,7 +438,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=400, detail="当前部署未开启多用户模式"
             )
         invite = settings.registration_invite_code.strip()
-        if not invite:
+        if not invite and not _registration_open(request):
             raise HTTPException(status_code=403, detail="管理员未开放注册")
         rate_limit(request, "register", settings.register_rate_limit)
 
@@ -437,18 +456,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         if len(password) > 256:
             raise HTTPException(status_code=400, detail="密码过长")
-        if not secrets.compare_digest(
-            body.invite_code.strip(), invite
-        ):
-            raise HTTPException(status_code=403, detail="邀请码不正确")
 
         repo: UserRepo = state(request).user_repo
         if repo.get_by_email(email) is not None:
             raise HTTPException(status_code=409, detail="该邮箱已注册")
+
+        code = body.invite_code.strip()
         try:
-            user = repo.create(email, password)
+            if invite and secrets.compare_digest(code, invite):
+                # The environment code is a bootstrap master switch; it is
+                # not single-use and is not recorded in `invites`.
+                user = repo.create(email, password)
+            else:
+                user = repo.create_from_invite(email, password, code)
+        except InviteRejected:
+            raise HTTPException(
+                status_code=403, detail="邀请码无效、已用完或已过期"
+            ) from None
         except pg_errors.UniqueViolation:
-            # Two requests raced past the check above; the unique index won.
+            # Two requests raced past the check above; the unique index won
+            # and the invite use was rolled back with the transaction.
             raise HTTPException(
                 status_code=409, detail="该邮箱已注册"
             ) from None

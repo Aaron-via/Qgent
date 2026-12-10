@@ -9,6 +9,7 @@ from .config import Settings, get_settings
 from .db import Database, DatabaseUnavailable
 from .ingest import run_task
 from .logging import configure, log, request_id_var
+from .security import DbRateLimiter
 from .tasks import TaskRepo
 
 
@@ -41,6 +42,12 @@ def run_loop(
                 stale = repo.requeue_stale(max_age_minutes=10)
                 if stale:
                     log().info("requeued %s stale task(s)", stale)
+                if settings.rate_limit_backend == "postgres":
+                    # Counters for keys that stopped being used would
+                    # otherwise stay forever.
+                    removed = DbRateLimiter(db).prune()
+                    if removed:
+                        log().info("pruned %s rate-limit row(s)", removed)
             except DatabaseUnavailable as exc:
                 log().warning("worker could not inspect the queue: %s", exc)
             except Exception:

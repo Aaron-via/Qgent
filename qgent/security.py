@@ -198,3 +198,60 @@ class RateLimiter:
                 return False, retry_after
             hits.append(now)
             return True, 0.0
+
+
+class DbRateLimiter:
+    """Fixed-window limiter backed by Postgres.
+
+    Every API process shares `rate_limits`, so `uvicorn --workers N` no longer
+    multiplies the configured limit. A fixed window allows a burst at a
+    boundary; that is acceptable for login/upload quotas and keeps each check
+    to a single upsert. Enable with RATE_LIMIT_BACKEND=postgres.
+    """
+
+    def __init__(self, db) -> None:
+        self.db = db
+
+    def allow(self, key: str, spec: str) -> tuple[bool, float]:
+        rule = parse_rule(spec)
+        if rule.limit <= 0 or rule.window <= 0:
+            return True, 0.0
+        bucket, _, ident = key.partition(":")
+
+        with self.db.write() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO rate_limits (bucket, key, window_start, count)
+                VALUES (
+                    %s, %s,
+                    to_timestamp(
+                        floor(extract(epoch FROM now()) / %s::float8)
+                        * %s::float8
+                    ),
+                    1
+                )
+                ON CONFLICT (bucket, key, window_start)
+                DO UPDATE SET count = rate_limits.count + 1
+                RETURNING count,
+                          EXTRACT(EPOCH FROM (
+                              window_start
+                              + make_interval(secs => %s::float8)
+                          )) AS window_end
+                """,
+                (bucket, ident, rule.window, rule.window, rule.window),
+            )
+            count, window_end = cur.fetchone()
+
+        if int(count) > rule.limit:
+            return False, max(1.0, float(window_end) - time.time())
+        return True, 0.0
+
+    def prune(self, window_seconds: float = 3600.0) -> int:
+        """Drop counters older than one window; called by the worker."""
+        with self.db.write() as conn, conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM rate_limits"
+                " WHERE window_start < NOW() - make_interval(secs => %s::float8)",
+                (window_seconds,),
+            )
+            return int(cur.rowcount or 0)

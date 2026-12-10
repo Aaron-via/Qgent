@@ -47,12 +47,12 @@ def test_registration_is_closed_without_an_invite_code() -> None:
 
 
 def test_registration_validates_input_before_touching_the_database() -> None:
+    # Email and password checks run before any query; the invite itself is
+    # redeemed against the `invites` table (covered by the Postgres suite).
     with make_client() as client:
         assert register(client, email="not-an-email").status_code == 400
         assert register(client, password="short").status_code == 400
-        response = register(client, invite_code="wrong")
-        assert response.status_code == 403
-        assert "邀请码" in response.json()["detail"]
+        assert register(client, password="x" * 300).status_code == 400
 
 
 def test_session_advertises_registration() -> None:

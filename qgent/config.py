@@ -63,13 +63,17 @@ class Settings(BaseSettings):
 
     # -- limits -----------------------------------------------------------
     max_upload_bytes: int = 50 * 1024 * 1024
-    # 0 = unlimited. Per-user caps are checked at upload time.
-    max_papers_per_user: int = 0
-    max_storage_bytes_per_user: int = 0
+    # Per-user caps checked at upload time. 0 = unlimited, but the defaults
+    # are finite so one account cannot fill the disk or the queue.
+    max_papers_per_user: int = 200
+    max_storage_bytes_per_user: int = 2 * 1024 * 1024 * 1024
     chat_rate_limit: str = "20/min"
     upload_rate_limit: str = "2/hour"
     login_rate_limit: str = "5/min"
     cancel_rate_limit: str = "10/min"
+    # memory | postgres. Use postgres when running several API workers, so the
+    # limit is shared instead of multiplied by the worker count.
+    rate_limit_backend: str = "memory"
 
     # -- ingest -----------------------------------------------------------
     parse_timeout: int = 3600
