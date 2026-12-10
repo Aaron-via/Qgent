@@ -1,19 +1,81 @@
+name: qgent
+
+# One command for the whole service:
+#   docker compose up -d --build
+#
+# .env supplies the model keys and auth settings; DATABASE_URL is overridden
+# here so the containers talk to the `db` service instead of localhost.
+
 services:
-  postgres:
+  db:
     image: pgvector/pgvector:pg16
-    container_name: qgent-postgres
-    restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-qgent}
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?copy .env.example to .env and set POSTGRES_PASSWORD}"
       POSTGRES_DB: ${POSTGRES_DB:-qgent_db}
-    ports:
-      - "5432:5432"
     volumes:
+      # Bind mount, not a named volume: existing deployments already keep
+      # their data in ./pgdata.
       - ./pgdata:/var/lib/postgresql/data
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-qgent} -d ${POSTGRES_DB:-qgent_db}"]
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-qgent} -d ${POSTGRES_DB:-qgent_db}",
+        ]
       interval: 5s
+      timeout: 3s
+      retries: 20
+    ports:
+      # Keep the database off the network; the API reaches it as `db`.
+      - "127.0.0.1:5432:5432"
+
+  api:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-qgent}:${POSTGRES_PASSWORD:-qgent}@db:5432/${POSTGRES_DB:-qgent_db}
+      HOST: 0.0.0.0
+      PORT: "8000"
+      # The worker is its own service; the API should not also ingest.
+      EMBED_WORKER: "0"
+      AUTO_MIGRATE: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./pdfs:/app/pdfs
+      - ./parsed:/app/parsed
+      - ./runs:/app/runs
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)",
+        ]
+      interval: 15s
       timeout: 5s
-      retries: 10
+      retries: 5
+    restart: unless-stopped
+
+  worker:
+    build: .
+    command: ["python", "-m", "qgent.worker"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-qgent}:${POSTGRES_PASSWORD:-qgent}@db:5432/${POSTGRES_DB:-qgent_db}
+      EMBED_WORKER: "0"
+    # Start after the API has migrated the schema.
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - ./pdfs:/app/pdfs
+      - ./parsed:/app/parsed
+      - ./runs:/app/runs
+    restart: unless-stopped

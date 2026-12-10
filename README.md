@@ -374,7 +374,7 @@ Web 层读同一个状态：文献库里 `partial` 的论文带一个「缺 N �
 | `embed_claims.py` | 315 | 唯一能回填历史 `claims.embedding IS NULL` 行的工具 |
 | `requirements.txt` | — | 运行时直接依赖 + 版本 pin（含服务层） |
 | `requirements-dev.txt` / `requirements-ci.txt` | — | pytest / ruff；CI 版本不含 MinerU，避免几 GB 的推理栈 |
-| `docker-compose.yml` | 19 | PostgreSQL 16 + pgvector |
+| `docker-compose.yml` / `Dockerfile` | — | PostgreSQL + API + worker；多阶段镜像（Node 构建前端 → Python 运行时） |
 
 `embed_claims.py` 是第一代拆分式实现的**唯一遗存**——同代的 `extract_to_db.py` / `save_to_db.py` / `extract_text_chunks.py`（共 3187 行）已于 2026-11-05 删除，`ab_test_row_coverage.py`（一次性的 A/B 实验脚本）同时删除。
 
@@ -401,13 +401,13 @@ Web 层读同一个状态：文献库里 `partial` 的论文带一个「缺 N �
 - **跨进程会话**：对话历史写进 `chat_messages`，任意 API worker 都能重建；`qgent_state.data_version` 在入库/补全后自增，所有进程据此丢弃旧系统提示。
 - **入库按用户串行**：ingest/repair 用 `qgent:user:<id>` advisory lock；同一用户一次只跑一个，不同用户可在多个 `qgent.worker` 进程上并行。`parse_pdf.py --only <stem>` 保证一次只碰自己的 PDF，不会重复解析。解析单篇约 6 GB 内存，32 GB 机器建议先跑 2 个 worker。
 - **阶段并发槽**：`PARSE_CONCURRENCY`（默认 2）和 `EXTRACT_CONCURRENCY`（默认 2）用 Postgres advisory slot 限制全局同时解析/抽取的数量，worker 进程数再多也不会超过这个上限。抽取阶段受 API 限额约束，解析阶段受内存约束。
-- **每用户配额**：`MAX_PAPERS_PER_USER` / `MAX_STORAGE_BYTES_PER_USER`（0 = 不限），上传时检查论文数和用户目录里的 PDF 总大小。
+- **每用户配额**：`MAX_PAPERS_PER_USER`（默认 200 篇）/ `MAX_STORAGE_BYTES_PER_USER`（默认 2 GiB），上传时检查论文数和用户目录里的 PDF 总大小；设为 0 表示不限。
 - **LLM 预算与台账**：`LLM_REQUESTS_PER_MINUTE` 是跨进程的全局 RPM 窗口（chat + 抽取共享）；每次成功调用把 prompt/completion/total tokens、按 `LLM_INPUT_COST_PER_MILLION` / `LLM_OUTPUT_COST_PER_MILLION` 估算的 cost 写进 `llm_calls`；`MAX_DAILY_TOKENS_PER_USER` 超限时聊天返回 429、抽取任务失败并带原因。`GET /api/usage` 返回当前用户今日 tokens/cost/calls/上限；`/metrics` 有 `qgent_llm_calls_total`、`qgent_llm_tokens_total`、`qgent_llm_cost_total`。
 - **重试策略**：chat 与抽取都是指数退避 + jitter，并尊重 `Retry-After`（上限 30s）；`429/5xx` 才重试，`4xx` 立即失败。
 - **读路径压测**：`python scripts/bench_api.py --url ... --requests 200 --concurrency 10`，输出 p50/p95/p99 和 RPS；不调用模型。
 - **并发聊天压测**：`scripts/stub_llm.py` 提供固定模型响应，`scripts/load_chat.py` 并发打 `/api/chat`。stub + 独立 API 实例的实测（60 请求、8 并发、stub 延迟 20ms）：**0 错误、16.6 RPS、p50 441ms、p95 562ms、p99 778ms**。测试实例要把 `CHAT_RATE_LIMIT` 调高，否则默认 20/min 会在第 20 个请求后 429。
-- **鉴权与限流**：默认单用户模式，设置 `APP_PASSWORD` 后 `/api/*` 需要签名 Cookie（`/api/login`）。`MULTI_TENANT=1` 时切换为邮箱+密码登录：`users` 表、签名 Cookie、`user_id` 行级隔离（论文/任务/会话/文件）。`/api/chat`、`/api/upload`、`/api/repair`、`/api/login` 按进程滑动窗口限流。
-- **多租户**：`MULTI_TENANT=1` 后，`papers/tasks/chat_messages.user_id` 把数据按用户隔离；`guard_sql` 在多篇模式注入 `user_id`，目标表通过 `paper_id IN (SELECT id FROM papers WHERE user_id = …)` 收口。引导账号 `owner@local`，密码取 `ADMIN_PASSWORD`/`APP_PASSWORD`，都没有则启动时生成一次并打到日志。用户管理用 CLI：`python -m qgent.users add/list/set-password`。设置 `REGISTRATION_INVITE_CODE` 后登录页会出现自助注册入口（`POST /api/register`，邀请码校验 + 邮箱唯一 + PBKDF2），留空则只能由管理员开户。owner（id=1）继续使用仓库根下的旧文件目录，新用户使用 `pdfs/u<id>/`、`parsed/u<id>/`、`runs/u<id>/`。
+- **鉴权与限流**：默认单用户模式，设置 `APP_PASSWORD` 后 `/api/*` 需要签名 Cookie（`/api/login`）。`MULTI_TENANT=1` 时切换为邮箱+密码登录：`users` 表、签名 Cookie、`user_id` 行级隔离（论文/任务/会话/文件）。`/api/chat`、`/api/upload`、`/api/repair`、`/api/login`、`/api/register` 按进程滑动窗口限流；设置 `RATE_LIMIT_BACKEND=postgres` 后改用 `rate_limits` 表计数，多 API worker 共享同一额度。
+- **多租户**：`MULTI_TENANT=1` 后，`papers/tasks/chat_messages.user_id` 把数据按用户隔离；`guard_sql` 在多篇模式注入 `user_id`，目标表通过 `paper_id IN (SELECT id FROM papers WHERE user_id = …)` 收口。引导账号 `owner@local`，密码取 `ADMIN_PASSWORD`/`APP_PASSWORD`，都没有则启动时生成一次并打到日志。用户管理用 CLI：`python -m qgent.users add/list/set-password`。自助注册有两种入口：`REGISTRATION_INVITE_CODE` 是可用无限次的总码；更细粒度的邀请（一次性、绑定邮箱、带有效期）用 `python -m qgent.users invite add [--email x] [--uses N] [--days N]` 生成，`invite list` 查看用量。注册接口 `POST /api/register` 在同一事务里消耗邀请并创建用户，邮箱唯一冲突会回滚邀请次数；留空且没有可用邀请时只能由管理员开户。owner（id=1）继续使用仓库根下的旧文件目录，新用户使用 `pdfs/u<id>/`、`parsed/u<id>/`、`runs/u<id>/`。
 - **上传校验**：大小上限、`%PDF-` magic bytes、SHA-256 去重；重复文件直接生成一条 `done` 任务，不再重抽。旧库升级后跑一次 `python -m qgent.backfill` 回填历史论文的哈希，否则第一次重复上传仍会解析一次。
 - **可终止的入库**：卡片在 `queued` / `parsing` / `extracting` 阶段点叉号会弹确认；确认后杀掉 MinerU/抽取子进程树，删除本次上传的 PDF、`parsed/<stem>/`、`runs/<stem>/` 和任务行。抽取是最后一次性提交，杀在中途不会留下半篇论文；如果提交刚好赢了竞态，数据会保留、任务标 `done`（「取消来迟」）。已入库的论文不受影响；补全任务不可终止。
 - **迁移与索引**：启动时按 `qgent/migrations/*.sql` 增量执行（`schema_migrations` 记录版本），补上 `paper_id`、`papers(created_at)`、`papers(lower(title))` 等索引。

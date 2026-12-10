@@ -1,0 +1,42 @@
+# Build context for the service image. Keep it small: everything generated
+# locally is rebuilt inside the image or mounted at runtime.
+
+.git
+.github
+.gitignore
+
+# Python
+.venv
+venv
+__pycache__
+*.py[cod]
+*.egg-info
+.pytest_cache
+
+# Node
+web/node_modules
+web/dist
+web/test-results
+web/playwright-report
+web/.vite
+
+# Runtime data and secrets
+.env
+.env.*
+!.env.example
+pdfs
+parsed
+runs
+blobs
+backups
+pgdata
+content_tree.json
+extracted
+output_test
+*.log
+
+# Docs and editor noise
+.idea
+.vscode
+.DS_Store
+Thumbs.db
