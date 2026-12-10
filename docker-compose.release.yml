@@ -1,0 +1,85 @@
+name: qgent
+
+# Distribution profile: run the image pushed to the registry instead of
+# building from source. Local development keeps using docker-compose.yml.
+#
+#   docker compose -f docker-compose.release.yml pull
+#   docker compose -f docker-compose.release.yml up -d
+#
+# The db service is identical to docker-compose.yml on purpose: the two files
+# are meant to be alternatives, not layered overrides (Compose cannot remove
+# a `build:` key from the base file through an override).
+
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-qgent}
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?copy .env.example to .env and set POSTGRES_PASSWORD}"
+      POSTGRES_DB: ${POSTGRES_DB:-qgent_db}
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-qgent} -d ${POSTGRES_DB:-qgent_db}",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    ports:
+      - "127.0.0.1:5432:5432"
+
+  api:
+    image: crpi-os20b5jjxssx92dt.cn-shanghai.personal.cr.aliyuncs.com/aaronvia/qgent:0.1.0
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-qgent}:${POSTGRES_PASSWORD:-qgent}@db:5432/${POSTGRES_DB:-qgent_db}
+      HOST: 0.0.0.0
+      PORT: "8000"
+      EMBED_WORKER: "0"
+      AUTO_MIGRATE: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./pdfs:/app/pdfs
+      - ./parsed:/app/parsed
+      - ./runs:/app/runs
+      - hf_cache:/root/.cache/huggingface
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  worker:
+    image: crpi-os20b5jjxssx92dt.cn-shanghai.personal.cr.aliyuncs.com/aaronvia/qgent:0.1.0
+    command: ["python", "-m", "qgent.worker"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-qgent}:${POSTGRES_PASSWORD:-qgent}@db:5432/${POSTGRES_DB:-qgent_db}
+      EMBED_WORKER: "0"
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - ./pdfs:/app/pdfs
+      - ./parsed:/app/parsed
+      - ./runs:/app/runs
+      - hf_cache:/root/.cache/huggingface
+    restart: unless-stopped
+
+volumes:
+  hf_cache:
