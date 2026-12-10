@@ -272,6 +272,12 @@ def _off_journal(argv):
     argv = list(argv)
     if "--no-journal" not in argv:
         argv.append("--no-journal")
+    # The stub assigns injected faults by call number (`table 1`, `batch 2`).
+    # With calls running concurrently, which unit receives that number would
+    # depend on thread scheduling, so the suite pins the sequential path here;
+    # concurrency is covered by tests/test_extract_concurrency.py.
+    if "--concurrency" not in argv:
+        argv.extend(["--concurrency", "1"])
     return argv
 
 

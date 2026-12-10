@@ -400,7 +400,8 @@ Web 层读同一个状态：文献库里 `partial` 的论文带一个「缺 N �
 - **持久任务**：上传/补全写入 Postgres `tasks` 表；worker 用 `SELECT ... FOR UPDATE SKIP LOCKED` 领取。任务在重启后仍在，`uvicorn --workers N` 不再丢卡片。
 - **跨进程会话**：对话历史写进 `chat_messages`，任意 API worker 都能重建；`qgent_state.data_version` 在入库/补全后自增，所有进程据此丢弃旧系统提示。
 - **入库按用户串行**：ingest/repair 用 `qgent:user:<id>` advisory lock；同一用户一次只跑一个，不同用户可在多个 `qgent.worker` 进程上并行。`parse_pdf.py --only <stem>` 保证一次只碰自己的 PDF，不会重复解析。解析单篇约 6 GB 内存，32 GB 机器建议先跑 2 个 worker。
-- **阶段并发槽**：`PARSE_CONCURRENCY`（默认 2）和 `EXTRACT_CONCURRENCY`（默认 2）用 Postgres advisory slot 限制全局同时解析/抽取的数量，worker 进程数再多也不会超过这个上限。抽取阶段受 API 限额约束，解析阶段受内存约束。
+- **阶段并发槽**：`PARSE_CONCURRENCY`（默认 2）和 `EXTRACT_CONCURRENCY`（默认 2）用 Postgres advisory slot 限制全局同时解析/抽取的论文数量，worker 进程数再多也不会超过这个上限。抽取阶段受 API 限额约束，解析阶段受内存约束。
+- **单篇内的调用并发**：`EXTRACT_CALL_CONCURRENCY`（默认 4）让同一篇论文的表调用和文本批次并发执行，答案仍按原顺序处理，行数与串行一致；全局 `LLM_REQUESTS_PER_MINUTE` 仍然逐调用限流。
 - **每用户配额**：`MAX_PAPERS_PER_USER`（默认 200 篇）/ `MAX_STORAGE_BYTES_PER_USER`（默认 2 GiB），上传时检查论文数和用户目录里的 PDF 总大小；设为 0 表示不限。
 - **LLM 预算与台账**：`LLM_REQUESTS_PER_MINUTE` 是跨进程的全局 RPM 窗口（chat + 抽取共享）；每次成功调用把 prompt/completion/total tokens、按 `LLM_INPUT_COST_PER_MILLION` / `LLM_OUTPUT_COST_PER_MILLION` 估算的 cost 写进 `llm_calls`；`MAX_DAILY_TOKENS_PER_USER` 超限时聊天返回 429、抽取任务失败并带原因。`GET /api/usage` 返回当前用户今日 tokens/cost/calls/上限；`/metrics` 有 `qgent_llm_calls_total`、`qgent_llm_tokens_total`、`qgent_llm_cost_total`。
 - **重试策略**：chat 与抽取都是指数退避 + jitter，并尊重 `Retry-After`（上限 30s）；`429/5xx` 才重试，`4xx` 立即失败。

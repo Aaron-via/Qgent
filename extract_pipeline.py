@@ -156,6 +156,7 @@ import re
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -241,6 +242,11 @@ DEFAULT_TEXT_MAX_CHARS = 6_000
 DEFAULT_TEXT_BATCH_SIZE = 5
 DEFAULT_MIN_TEXT_CHARS = 20
 DEFAULT_LLM_SLEEP = 0.5
+# LLM calls to keep in flight within one paper. The global
+# LLM_REQUESTS_PER_MINUTE budget is still enforced per call, so this only
+# affects how much wall-clock time the waiting overlaps.
+DEFAULT_CALL_CONCURRENCY = 4
+MAX_CALL_CONCURRENCY = 16
 DEFAULT_EMBED_BATCH_SIZE = 10
 EMBED_RETRIES = 2
 RETRY_BACKOFF_SECONDS = 1.5
@@ -990,6 +996,36 @@ class APIUnavailableError(RuntimeError):
     endpoint or an account problem stops the run rather than filling the
     database with junk.
     """
+
+
+def _call_many(
+    call: Callable[[int], Any], count: int, workers: int
+) -> list[tuple[Any, Exception | None]]:
+    """Run `call(i)` for every i in range(count), at most `workers` at once.
+
+    Results keep the input order, so the sequential pass that follows is
+    deterministic. Only `LLMError` is captured; anything else is a programming
+    error and propagates. The global requests-per-minute budget and the usage
+    ledger are enforced inside `call`, so concurrency here does not bypass
+    them -- it only overlaps the waiting.
+    """
+    results: list[tuple[Any, Exception | None]] = []
+    if workers <= 1 or count <= 1:
+        for index in range(count):
+            try:
+                results.append((call(index), None))
+            except LLMError as exc:
+                results.append((None, exc))
+        return results
+
+    with ThreadPoolExecutor(max_workers=min(workers, count)) as pool:
+        futures = [pool.submit(call, index) for index in range(count)]
+        for future in futures:
+            try:
+                results.append((future.result(), None))
+            except LLMError as exc:
+                results.append((None, exc))
+    return results
 
 
 def _completion_text(response: Any) -> str | None:
@@ -3368,6 +3404,10 @@ def extract_experiments(
     dropped before the first call.  Only the tables left over count towards
     the abort rule above, so a resumed run that has nothing left to do
     finishes cleanly instead of looking like a dead API.
+
+    With `--concurrency > 1` the per-table calls run in parallel; their
+    answers are still processed in the original order, so rows, reports and
+    the journal stay deterministic.
     """
     units = build_table_units(tree)
     paper_title = as_str(tree.get("title")) or ""
@@ -3424,17 +3464,36 @@ def extract_experiments(
     reports: list[dict[str, Any]] = []
     last_table_error: Exception | None = None
 
-    for position, unit in enumerate(units, start=1):
+    def call_table(index: int) -> dict[str, Any]:
+        unit = units[index]
         LOG.info(
             "[%d/%d] %s, block %d (%d chars; caption candidates: %d)",
-            position,
+            index + 1,
             len(units),
             unit.sec_title,
             unit.block_index,
             len(unit.table),
             len(unit.captions),
         )
+        return client.chat_json(
+            TABLE_SYSTEM,
+            table_prompt(unit, paper_title, args.max_chars),
+            expect="table",
+        )
 
+    call_workers = max(
+        1,
+        min(int(getattr(args, "concurrency", 1) or 1), MAX_CALL_CONCURRENCY),
+    )
+    if call_workers > 1 and len(units) > 1:
+        LOG.info(
+            "Table calls: %d unit(s), %d at a time",
+            len(units),
+            min(call_workers, len(units)),
+        )
+    calls = _call_many(call_table, len(units), call_workers)
+
+    for position, unit in enumerate(units, start=1):
         report: dict[str, Any] = {
             "evidence_path": unit.evidence_path,
             "sec_title": unit.sec_title,
@@ -3453,11 +3512,9 @@ def extract_experiments(
         }
 
         try:
-            raw = client.chat_json(
-                TABLE_SYSTEM,
-                table_prompt(unit, paper_title, args.max_chars),
-                expect="table",
-            )
+            raw, call_error = calls[position - 1]
+            if call_error is not None:
+                raise call_error
         except LLMError as exc:
             stats.failed_tables += 1
             last_table_error = exc
@@ -3865,6 +3922,12 @@ def extract_text_layer(
     model with every batch.  Labels are resolved as each batch is answered, so
     a word coined in one batch is part of the vocabulary of the next, and the
     file is saved whenever it has grown.
+
+    `--concurrency` fetches batches in waves: calls within a wave run
+    together, then the answers are fanned out in document order.  A wave sees
+    the vocabulary as it stood when the wave started, and the next wave sees
+    the labels the previous one coined.  `--concurrency 1` is the original
+    batch-by-batch behaviour.
     """
     stats = TextStats()
     blocks = build_text_blocks(tree, args.min_chars, args.include_preamble, stats)
@@ -3942,25 +4005,69 @@ def extract_text_layer(
     labels: dict[int, list[str]] = {}
     failed_blocks: set[int] = set()
     last_batch_error: Exception | None = None
-    offset = 0
+
+    batch_meta: list[tuple[int, int, list[Any]]] = []
+    cursor = 0
     for position, batch in enumerate(batches, start=1):
-        batch_start, offset = offset, offset + len(batch)
-        first, last = batch[0].evidence_path, batch[-1].evidence_path
+        batch_meta.append((position, cursor, batch))
+        cursor += len(batch)
+
+    call_workers = max(
+        1,
+        min(int(getattr(args, "concurrency", 1) or 1), MAX_CALL_CONCURRENCY),
+    )
+    if call_workers > 1 and len(batch_meta) > 1:
         LOG.info(
-            "[%d/%d] %d block(s): %s ... %s",
-            position,
-            len(batches),
-            len(batch),
-            first,
-            last,
+            "Text calls: %d batch(es), %d at a time",
+            len(batch_meta),
+            min(call_workers, len(batch_meta)),
         )
-        try:
-            raw_elements = client.chat_json(
-                UNIFIED_TEXT_SYSTEM,
-                unified_text_prompt(batch, paper_title, args.text_max_chars, vocab),
-                expect="array",
-            )
-        except LLMError as exc:
+
+    def iter_batch_results():
+        # Calls within a wave share the vocabulary as it stands when the wave
+        # starts; the sequential pass updates it before the next wave's
+        # prompts are built. With --concurrency 1 this is exactly the old
+        # batch-by-batch behaviour.
+        for wave_start in range(0, len(batch_meta), call_workers):
+            wave = batch_meta[wave_start : wave_start + call_workers]
+
+            def call_batch(local: int) -> list[Any]:
+                position, _start, batch = wave[local]
+                LOG.info(
+                    "[%d/%d] %d block(s): %s ... %s",
+                    position,
+                    len(batches),
+                    len(batch),
+                    batch[0].evidence_path,
+                    batch[-1].evidence_path,
+                )
+                return client.chat_json(
+                    UNIFIED_TEXT_SYSTEM,
+                    unified_text_prompt(
+                        batch, paper_title, args.text_max_chars, vocab
+                    ),
+                    expect="array",
+                )
+
+            results = _call_many(call_batch, len(wave), call_workers)
+            for local, (position, batch_start, batch) in enumerate(wave):
+                raw_elements, call_error = results[local]
+                yield position, batch_start, batch, raw_elements, call_error
+            if (
+                args.llm_sleep > 0
+                and wave_start + call_workers < len(batch_meta)
+            ):
+                time.sleep(args.llm_sleep)
+
+    for (
+        position,
+        batch_start,
+        batch,
+        raw_elements,
+        call_error,
+    ) in iter_batch_results():
+        if call_error is not None:
+            exc = call_error
             stats.failed_batches += 1
             last_batch_error = exc
             failed_blocks.update(range(batch_start, batch_start + len(batch)))
@@ -3980,8 +4087,6 @@ def extract_text_layer(
                 len(batch),
                 exc,
             )
-            if args.llm_sleep > 0 and position < len(batches):
-                time.sleep(args.llm_sleep)
             continue
 
         used: set[int] = set()
@@ -4061,9 +4166,6 @@ def extract_text_layer(
                     vocab.path,
                     exc,
                 )
-
-        if args.llm_sleep > 0 and position < len(batches):
-            time.sleep(args.llm_sleep)
 
     stats.blocks_lost_to_failed_batches = len(failed_blocks)
     if stats.batches and stats.failed_batches == stats.batches:
@@ -5899,6 +6001,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              f"(default: {DEFAULT_TEXT_BATCH_SIZE})",
     )
     parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=int(
+            os.getenv(
+                "EXTRACT_CALL_CONCURRENCY", str(DEFAULT_CALL_CONCURRENCY)
+            )
+        ),
+        help=f"LLM calls to run at once within one paper, "
+             f"1-{MAX_CALL_CONCURRENCY} (default: {DEFAULT_CALL_CONCURRENCY}). "
+             f"The global LLM_REQUESTS_PER_MINUTE budget still applies to "
+             f"every call; this only overlaps the waiting",
+    )
+    parser.add_argument(
         "--min-chars",
         type=int,
         default=DEFAULT_MIN_TEXT_CHARS,
@@ -6110,6 +6225,10 @@ def validate_args(args: argparse.Namespace) -> str | None:
         return "a path to content_tree.json is required unless --scan is given"
     if args.batch_size < 1:
         return "--batch-size must be at least 1"
+    if not 1 <= args.concurrency <= MAX_CALL_CONCURRENCY:
+        return (
+            f"--concurrency must be between 1 and {MAX_CALL_CONCURRENCY}"
+        )
     if not 5 <= args.batch_size <= 10:
         LOG.warning(
             "--batch-size=%d is outside the recommended 5-10 range",
@@ -6355,7 +6474,17 @@ def _llm_hooks(args: argparse.Namespace):
         from qgent.llm import LLMLimiter, UsageLedger, check_daily_quota
 
         settings = get_settings()
-        db = Database(args.dsn, 1, 2)
+        concurrency = max(
+            1,
+            min(
+                int(getattr(args, "concurrency", 1) or 1),
+                MAX_CALL_CONCURRENCY,
+            ),
+        )
+        # Each in-flight call may hold one connection for the budget check and
+        # one for the usage ledger; size the pool so concurrency cannot starve
+        # the heartbeat.
+        db = Database(args.dsn, 1, concurrency + 2)
         limiter = LLMLimiter(db, settings.llm_requests_per_minute)
         ledger = UsageLedger(
             db,

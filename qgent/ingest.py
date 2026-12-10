@@ -647,6 +647,8 @@ def run_ingest(
             "0",
             "--max-tokens",
             str(settings.extract_max_tokens),
+            "--concurrency",
+            str(settings.extract_call_concurrency),
             "--user-id",
             str(user_id),
         ]
@@ -782,6 +784,8 @@ def run_repair(
                 "0",
                 "--max-tokens",
                 str(settings.extract_max_tokens),
+                "--concurrency",
+                str(settings.extract_call_concurrency),
                 "--user-id",
                 str(user_id),
             ],

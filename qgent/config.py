@@ -81,6 +81,9 @@ class Settings(BaseSettings):
     extract_max_tokens: int = 16384
     parse_concurrency: int = 2
     extract_concurrency: int = 2
+    # LLM calls kept in flight inside one paper's extraction. The global
+    # requests-per-minute budget still caps the actual rate.
+    extract_call_concurrency: int = 4
     slot_wait_timeout: int = 3600
     embed_worker: bool = True
     worker_poll_seconds: float = 1.0
